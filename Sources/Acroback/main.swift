@@ -259,6 +259,35 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    @discardableResult
+    func removeSavedSignature(id: UUID) -> Bool {
+        guard let url = signatureLibraryURL else {
+            status = "Could not remove the saved signature."
+            return false
+        }
+
+        let updated = savedSignatures.filter { $0.id != id }
+        guard updated.count != savedSignatures.count else { return false }
+
+        do {
+            if updated.isEmpty {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
+            } else {
+                let data = try JSONEncoder().encode(updated)
+                try data.write(to: url, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+            savedSignatures = updated
+            status = "Removed saved signature"
+            return true
+        } catch {
+            status = "Could not remove saved signature: \(error.localizedDescription)"
+            return false
+        }
+    }
+
     func presentSignatureSheet() {
         guard document?.page(at: selectedPage) != nil else { return }
         activeSheet = .signature
@@ -885,6 +914,8 @@ struct SignatureSheet: View {
     @State private var strokes: [SignatureStroke] = []
     @State private var signatureName = "My Signature"
     @State private var selectedSavedSignatureID: UUID?
+    @State private var signaturePendingDeletion: SavedSignature?
+    @State private var showingDeleteConfirmation = false
 
     private var selectedSavedSignature: SavedSignature? {
         model.savedSignatures.first { $0.id == selectedSavedSignatureID }
@@ -942,25 +973,47 @@ struct SignatureSheet: View {
                     ScrollView(.horizontal) {
                         HStack(spacing: 8) {
                             ForEach(model.savedSignatures) { signature in
-                                Button {
-                                    strokes.removeAll()
-                                    signatureName = signature.name
-                                    selectedSavedSignatureID = signature.id
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        SignatureInk(strokes: signature.strokes)
-                                            .frame(width: 116, height: 38)
-                                        Text(signature.name)
-                                            .font(.caption)
-                                            .lineLimit(1)
+                                ZStack(alignment: .topTrailing) {
+                                    Button {
+                                        strokes.removeAll()
+                                        signatureName = signature.name
+                                        selectedSavedSignatureID = signature.id
+                                    } label: {
+                                        VStack(spacing: 4) {
+                                            SignatureInk(strokes: signature.strokes)
+                                                .frame(width: 116, height: 38)
+                                            Text(signature.name)
+                                                .font(.caption)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(8)
+                                        .frame(width: 136, height: 66)
+                                        .background(selectedSavedSignatureID == signature.id ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(selectedSavedSignatureID == signature.id ? Color.accentColor : .clear, lineWidth: 1.5))
                                     }
-                                    .padding(8)
-                                    .frame(width: 136, height: 66)
-                                    .background(selectedSavedSignatureID == signature.id ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(selectedSavedSignatureID == signature.id ? Color.accentColor : .clear, lineWidth: 1.5))
+                                    .buttonStyle(.plain)
+
+                                    Button(role: .destructive) {
+                                        signaturePendingDeletion = signature
+                                        showingDeleteConfirmation = true
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .symbolRenderingMode(.palette)
+                                            .foregroundStyle(.white, Color.secondary)
+                                            .background(Circle().fill(Color(nsColor: .controlBackgroundColor)))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Remove \(signature.name)")
+                                    .padding(4)
                                 }
-                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("Remove Signature", systemImage: "trash", role: .destructive) {
+                                        signaturePendingDeletion = signature
+                                        showingDeleteConfirmation = true
+                                    }
+                                }
                             }
                         }
                     }
@@ -986,6 +1039,19 @@ struct SignatureSheet: View {
         }
         .padding(24)
         .frame(width: 560)
+        .alert("Remove saved signature?", isPresented: $showingDeleteConfirmation, presenting: signaturePendingDeletion) { signature in
+            Button("Remove", role: .destructive) {
+                if model.removeSavedSignature(id: signature.id), selectedSavedSignatureID == signature.id {
+                    selectedSavedSignatureID = nil
+                }
+                signaturePendingDeletion = nil
+            }
+            Button("Cancel", role: .cancel) {
+                signaturePendingDeletion = nil
+            }
+        } message: { signature in
+            Text("\u{201C}\(signature.name)\u{201D} will be removed from this Mac.")
+        }
     }
 }
 

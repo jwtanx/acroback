@@ -10,7 +10,7 @@ Acroback is a native macOS PDF workspace built with SwiftUI, AppKit, and PDFKit.
 - Export all pages or the selected page as PNG, JPEG, or TIFF at a chosen DPI. JPEG quality is adjustable.
 - Save a separate PDF copy with Save As, leaving the source document unchanged.
 - Add editable text annotations with font family, size, weight, slant, and color controls; drag text and image annotations to reposition them, then undo edits.
-- Draw and place visual signature stamps; save signatures locally on this Mac for reuse.
+- Draw and place visual signature stamps; save signatures locally on this Mac for reuse and remove saved signatures from the picker.
 - Replace selected embedded PDF text in its existing text object while retaining its position and formatting where the embedded font supports the replacement.
 - Keep a visible recent edit history and restore the document to the state before the last action.
 - macOS menu shortcuts for opening, saving, saving a copy, and undoing.
