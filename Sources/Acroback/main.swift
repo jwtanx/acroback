@@ -1,10 +1,12 @@
 import AppKit
+import AcrobackPDFiumBridge
 import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
 enum EditorSheet: String, Identifiable {
     case exportImages
+    case addText
     case editText
 
     var id: String { rawValue }
@@ -65,6 +67,13 @@ final class EditorModel: ObservableObject {
     @Published var history: [HistoryItem] = []
     @Published var activeSheet: EditorSheet?
     @Published var textDraft = ""
+    @Published var textFontFamily = "System"
+    @Published var textFontSize = 16.0
+    @Published var textIsBold = false
+    @Published var textIsItalic = false
+    @Published var textColor = Color.black
+
+    let fontFamilies = ["System", "Helvetica Neue", "Avenir Next", "Georgia", "Times New Roman", "Courier New"]
 
     private struct Snapshot {
         let data: Data
@@ -73,10 +82,13 @@ final class EditorModel: ObservableObject {
     private var snapshots: [Snapshot] = []
     private var annotationBeingEdited: PDFAnnotation?
     private var selectedAnnotationPageIndex: Int?
+    private var embeddedTextBeingEdited: String?
+    private var embeddedTextPageIndex: Int?
     weak var pdfView: InteractivePDFView?
 
     var pageCount: Int { document?.pageCount ?? 0 }
     var canUndo: Bool { !snapshots.isEmpty }
+    var isEditingEmbeddedText: Bool { embeddedTextBeingEdited != nil }
 
     func openPDF() {
         let panel = NSOpenPanel()
@@ -221,40 +233,71 @@ final class EditorModel: ObservableObject {
     }
 
     func addText() {
+        guard document?.page(at: selectedPage) != nil else { return }
+        textDraft = ""
+        textFontFamily = "System"
+        textFontSize = 16
+        textIsBold = false
+        textIsItalic = false
+        textColor = .black
+        annotationBeingEdited = nil
+        embeddedTextBeingEdited = nil
+        activeSheet = .addText
+    }
+
+    func placeTextAnnotation() {
         guard let document, let page = document.page(at: selectedPage) else { return }
-        let alert = NSAlert()
-        alert.messageText = "Add text to page \(selectedPage + 1)"
-        alert.informativeText = "Adds an editable text annotation in the center of the page."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 26))
-        field.placeholderString = "Type your text"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Add Text")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = textDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         checkpoint("Added text annotation")
         let bounds = page.bounds(for: .mediaBox)
-        let box = CGRect(x: bounds.midX - 120, y: bounds.midY - 18, width: 240, height: 36)
+        let font = makeDraftFont()
+        let fontSize = font.pointSize
+        let width = min(max(72, (text as NSString).size(withAttributes: [.font: font]).width + 12), max(72, bounds.width - 24))
+        let height = max(28, fontSize * 1.6)
+        let x = min(max(bounds.minX + 12, bounds.midX - width / 2), bounds.maxX - width - 12)
+        let y = min(max(bounds.minY + 12, bounds.midY - height / 2), bounds.maxY - height - 12)
+        let box = CGRect(x: x, y: y, width: width, height: height)
         let annotation = PDFAnnotation(bounds: box, forType: .freeText, withProperties: nil)
         annotation.contents = text
-        annotation.font = NSFont.systemFont(ofSize: 16)
-        annotation.fontColor = .black
+        annotation.font = font
+        annotation.fontColor = NSColor(textColor)
         annotation.color = .clear
-        annotation.border = PDFBorder()
+        let border = PDFBorder()
+        border.lineWidth = 0
+        annotation.border = border
         page.addAnnotation(annotation)
         selectedAnnotation = annotation
         selectedAnnotationPageIndex = selectedPage
         revision += 1
-        status = "Added text annotation · drag it to reposition"
+        activeSheet = nil
+        status = "Added text · drag it to reposition"
     }
 
     func editSelectedText() {
         guard let annotation = selectedAnnotation else {
-            let selectedText = pdfView?.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            status = selectedText.isEmpty
-                ? "Select a text annotation added in Acroback first."
-                : "That text is embedded in the PDF. Acroback can edit text annotations it adds, but not embedded text yet."
+            guard let selection = pdfView?.currentSelection,
+                  let selectedText = selection.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !selectedText.isEmpty,
+                  let page = selection.pages.first,
+                  let document else {
+                status = "Select text in the PDF or click an Acroback text annotation first."
+                return
+            }
+            let pageIndex = document.index(for: page)
+            guard pageIndex != NSNotFound else {
+                status = "Could not locate the selected text's page."
+                return
+            }
+            embeddedTextBeingEdited = selectedText
+            embeddedTextPageIndex = pageIndex
+            annotationBeingEdited = nil
+            textDraft = selectedText
+            if let attributed = selection.attributedString, attributed.length > 0,
+               let font = attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont {
+                loadDraftStyle(font: font, color: attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+            }
+            activeSheet = .editText
             return
         }
         guard annotation.type == PDFAnnotationSubtype.freeText.rawValue else {
@@ -262,27 +305,42 @@ final class EditorModel: ObservableObject {
             return
         }
         annotationBeingEdited = annotation
+        embeddedTextBeingEdited = nil
+        embeddedTextPageIndex = nil
         textDraft = annotation.contents ?? ""
+        loadDraftStyle(font: annotation.font, color: annotation.fontColor)
         activeSheet = .editText
     }
 
-    func saveTextEdit() {
-        guard let annotation = annotationBeingEdited,
-              let document,
-              let pageIndex = selectedAnnotationPageIndex,
-              let page = document.page(at: pageIndex) else { return }
+    @discardableResult
+    func saveTextEdit() -> Bool {
         let text = textDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             status = "Text cannot be empty."
-            return
+            return false
         }
+        if let originalEmbeddedText = embeddedTextBeingEdited {
+            return replaceEmbeddedText(originalEmbeddedText, with: text)
+        }
+        guard let annotation = annotationBeingEdited,
+              let document,
+              let pageIndex = selectedAnnotationPageIndex,
+              let page = document.page(at: pageIndex) else { return false }
         checkpoint("Edited text annotation")
-        let updated = PDFAnnotation(bounds: annotation.bounds, forType: .freeText, withProperties: nil)
+        let font = makeDraftFont()
+        let pageBounds = page.bounds(for: .mediaBox)
+        let width = min(max(72, (text as NSString).size(withAttributes: [.font: font]).width + 12), max(72, pageBounds.width - 24))
+        var newBounds = annotation.bounds
+        newBounds.size = CGSize(width: width, height: max(newBounds.height, font.pointSize * 1.6))
+        newBounds.origin.x = min(newBounds.minX, pageBounds.maxX - width - 12)
+        let updated = PDFAnnotation(bounds: newBounds, forType: .freeText, withProperties: nil)
         updated.contents = text
-        updated.font = annotation.font ?? NSFont.systemFont(ofSize: 16)
-        updated.fontColor = annotation.fontColor ?? .black
-        updated.color = annotation.color
-        updated.border = annotation.border
+        updated.font = font
+        updated.fontColor = NSColor(textColor)
+        updated.color = .clear
+        let border = PDFBorder()
+        border.lineWidth = 0
+        updated.border = border
         page.removeAnnotation(annotation)
         page.addAnnotation(updated)
         selectedAnnotation = updated
@@ -291,6 +349,101 @@ final class EditorModel: ObservableObject {
         revision += 1
         pdfView?.needsDisplay = true
         status = "Updated text annotation"
+        return true
+    }
+
+    private func replaceEmbeddedText(_ original: String, with replacement: String) -> Bool {
+        if original == replacement {
+            embeddedTextBeingEdited = nil
+            embeddedTextPageIndex = nil
+            activeSheet = nil
+            status = "Text was unchanged"
+            return true
+        }
+        guard let document,
+              let pageIndex = embeddedTextPageIndex,
+              let inputData = document.dataRepresentation() else {
+            status = "Could not prepare the PDF for editing."
+            return false
+        }
+
+        let selectedUTF16 = Array(original.utf16) + [0]
+        let replacementUTF16 = Array(replacement.utf16) + [0]
+        var outputBytes: UnsafeMutablePointer<UInt8>?
+        var outputLength = 0
+        var errorBuffer = [CChar](repeating: 0, count: 512)
+        let succeeded = inputData.withUnsafeBytes { inputBuffer in
+            selectedUTF16.withUnsafeBufferPointer { selectedBuffer in
+                replacementUTF16.withUnsafeBufferPointer { replacementBuffer in
+                    errorBuffer.withUnsafeMutableBufferPointer { error in
+                        AcrobackPDFReplaceEmbeddedText(
+                            inputBuffer.bindMemory(to: UInt8.self).baseAddress,
+                            inputData.count,
+                            Int32(pageIndex),
+                            selectedBuffer.baseAddress,
+                            replacementBuffer.baseAddress,
+                            &outputBytes,
+                            &outputLength,
+                            error.baseAddress,
+                            error.count
+                        )
+                    }
+                }
+            }
+        }
+
+        guard succeeded == 1, let outputBytes, outputLength > 0 else {
+            if let outputBytes { AcrobackPDFFreeBytes(outputBytes) }
+            let message = errorBuffer.withUnsafeBufferPointer { buffer in
+                let value = buffer.baseAddress.map(String.init(cString:)) ?? ""
+                return value.isEmpty ? "PDFium could not replace the selected text." : value
+            }
+            status = message
+            return false
+        }
+        let outputData = Data(bytes: outputBytes, count: outputLength)
+        guard let editedDocument = PDFDocument(data: outputData),
+              let editedPage = editedDocument.page(at: pageIndex),
+              editedPage.string?.contains(replacement) == true else {
+            AcrobackPDFFreeBytes(outputBytes)
+            status = "The PDF did not retain the replacement text. Try a different font-supported phrase."
+            return false
+        }
+        AcrobackPDFFreeBytes(outputBytes)
+
+        checkpoint("Edited embedded PDF text")
+        self.document = editedDocument
+        selectedAnnotation = nil
+        selectedAnnotationPageIndex = nil
+        embeddedTextBeingEdited = nil
+        embeddedTextPageIndex = nil
+        activeSheet = nil
+        revision += 1
+        pdfView?.clearSelection()
+        status = "Updated embedded PDF text · save to write changes"
+        return true
+    }
+
+    private func makeDraftFont() -> NSFont {
+        let size = CGFloat(min(96, max(6, textFontSize)))
+        let base = textFontFamily == "System"
+            ? NSFont.systemFont(ofSize: size)
+            : (NSFont(name: textFontFamily, size: size) ?? NSFont.systemFont(ofSize: size))
+        var traits: NSFontTraitMask = []
+        if textIsBold { traits.insert(.boldFontMask) }
+        if textIsItalic { traits.insert(.italicFontMask) }
+        return traits.isEmpty ? base : NSFontManager.shared.convert(base, toHaveTrait: traits)
+    }
+
+    private func loadDraftStyle(font: NSFont?, color: NSColor?) {
+        guard let font else { return }
+        let family = font.familyName ?? "System"
+        textFontFamily = fontFamilies.contains(family) ? family : "System"
+        textFontSize = Double(font.pointSize)
+        let traits = NSFontManager.shared.traits(of: font)
+        textIsBold = traits.contains(.boldFontMask)
+        textIsItalic = traits.contains(.italicFontMask)
+        if let color { textColor = Color(nsColor: color) }
     }
 
     func selectAnnotation(_ annotation: PDFAnnotation?, on page: PDFPage?) {
@@ -306,6 +459,20 @@ final class EditorModel: ObservableObject {
         status = annotation.type == PDFAnnotationSubtype.freeText.rawValue
             ? "Selected text annotation · choose Edit Text to change it"
             : "Selected image annotation"
+    }
+
+    func annotationDragBegan() {
+        checkpoint("Moved annotation")
+    }
+
+    func annotationDragEnded(_ annotation: PDFAnnotation, on page: PDFPage) {
+        selectedAnnotation = annotation
+        if let document {
+            let index = document.index(for: page)
+            selectedAnnotationPageIndex = index == NSNotFound ? nil : index
+        }
+        revision += 1
+        status = "Moved selected annotation"
     }
 
     func addImage() {
@@ -505,16 +672,21 @@ struct TextAnnotationEditorSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Edit Text Annotation").font(.title3.bold())
-            Text("This edits text annotations added in Acroback. Text embedded in the original PDF is not directly editable yet.")
+            Text(model.isEditingEmbeddedText ? "Edit PDF Text" : "Edit Text").font(.title3.bold())
+            Text(model.isEditingEmbeddedText
+                 ? "Replaces the selected PDF text in place. The original position, size, and color are kept; Helvetica is used if the embedded font lacks replacement characters."
+                 : "Change the text and its appearance. Drag it on the page to reposition it.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $model.textDraft)
                 .font(.body)
-                .frame(minHeight: 112)
+                .frame(minHeight: 82)
                 .padding(4)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary, lineWidth: 1))
+            if !model.isEditingEmbeddedText {
+                TextStyleControls(model: model)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") {
@@ -522,7 +694,43 @@ struct TextAnnotationEditorSheet: View {
                     dismiss()
                 }
                 Button("Save Changes") {
-                    model.saveTextEdit()
+                    if model.saveTextEdit() { dismiss() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(model.textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 480, height: model.isEditingEmbeddedText ? 290 : 470)
+    }
+}
+
+struct AddTextSheet: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 10) {
+                Image(systemName: "textformat").font(.system(size: 23)).foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Add Text").font(.title3.bold())
+                    Text("Place editable text on page \(model.selectedPage + 1), then drag it into position.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            TextField("Type your text", text: $model.textDraft)
+                .textFieldStyle(.roundedBorder)
+            TextStyleControls(model: model)
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    model.activeSheet = nil
+                    dismiss()
+                }
+                Button("Add Text") {
+                    model.placeTextAnnotation()
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -531,7 +739,38 @@ struct TextAnnotationEditorSheet: View {
             }
         }
         .padding(24)
-        .frame(width: 480, height: 340)
+        .frame(width: 440, height: 390)
+    }
+}
+
+struct TextStyleControls: View {
+    @ObservedObject var model: EditorModel
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Picker("Font", selection: $model.textFontFamily) {
+                    ForEach(model.fontFamilies, id: \.self) { family in
+                        Text(family).tag(family)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+
+                HStack(spacing: 7) {
+                    Text("Size")
+                    TextField("16", value: $model.textFontSize, format: .number.precision(.fractionLength(0)))
+                        .frame(width: 52)
+                        .textFieldStyle(.roundedBorder)
+                    Text("pt").foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 16) {
+                Toggle("Bold", isOn: $model.textIsBold).toggleStyle(.checkbox)
+                Toggle("Italic", isOn: $model.textIsItalic).toggleStyle(.checkbox)
+                ColorPicker("Color", selection: $model.textColor, supportsOpacity: false)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
     }
 }
 
@@ -574,6 +813,8 @@ struct ContentView: View {
             switch sheet {
             case .exportImages:
                 ExportImagesSheet(model: model)
+            case .addText:
+                AddTextSheet(model: model)
             case .editText:
                 TextAnnotationEditorSheet(model: model)
             }
@@ -710,6 +951,8 @@ struct PDFCanvas: NSViewRepresentable {
         view.displayDirection = .vertical
         view.backgroundColor = NSColor(calibratedWhite: 0.23, alpha: 1)
         view.onAnnotationClick = { [weak model] annotation, page in model?.selectAnnotation(annotation, on: page) }
+        view.onAnnotationDragBegan = { [weak model] in model?.annotationDragBegan() }
+        view.onAnnotationDragEnded = { [weak model] annotation, page in model?.annotationDragEnded(annotation, on: page) }
         view.onPageChange = { [weak model] page in
             guard let model, let document = model.document else { return }
             if let index = document.index(for: page) as Int?, index != NSNotFound { model.selectedPage = index }
@@ -729,7 +972,20 @@ struct PDFCanvas: NSViewRepresentable {
 
 final class InteractivePDFView: PDFView {
     var onAnnotationClick: ((PDFAnnotation?, PDFPage?) -> Void)?
+    var onAnnotationDragBegan: (() -> Void)?
+    var onAnnotationDragEnded: ((PDFAnnotation, PDFPage) -> Void)?
     var onPageChange: ((PDFPage) -> Void)?
+
+    private struct AnnotationDrag {
+        let annotation: PDFAnnotation
+        let page: PDFPage
+        let startPoint: CGPoint
+        let startingBounds: CGRect
+        var didCheckpoint = false
+        var didMove = false
+    }
+
+    private var annotationDrag: AnnotationDrag?
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
@@ -740,8 +996,45 @@ final class InteractivePDFView: PDFView {
             }
             onAnnotationClick?(annotation, page)
             onPageChange?(page)
+            if let annotation {
+                annotationDrag = AnnotationDrag(annotation: annotation, page: page, startPoint: pagePoint, startingBounds: annotation.bounds)
+                return
+            }
         } else { onAnnotationClick?(nil, nil) }
+        annotationDrag = nil
         super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard var drag = annotationDrag else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let viewPoint = convert(event.locationInWindow, from: nil)
+        let pagePoint = convert(viewPoint, to: drag.page)
+        let dx = pagePoint.x - drag.startPoint.x
+        let dy = pagePoint.y - drag.startPoint.y
+        guard abs(dx) > 0.2 || abs(dy) > 0.2 else { return }
+        if !drag.didCheckpoint {
+            onAnnotationDragBegan?()
+            drag.didCheckpoint = true
+        }
+        drag.annotation.bounds = drag.startingBounds.offsetBy(dx: dx, dy: dy)
+        drag.didMove = true
+        annotationDrag = drag
+        annotationsChanged(on: drag.page)
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let drag = annotationDrag {
+            annotationDrag = nil
+            if drag.didMove {
+                onAnnotationDragEnded?(drag.annotation, drag.page)
+            }
+            return
+        }
+        super.mouseUp(with: event)
     }
 }
 
