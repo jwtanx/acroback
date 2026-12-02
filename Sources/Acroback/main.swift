@@ -3,6 +3,30 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum EditorSheet: String, Identifiable {
+    case exportImages
+    case editText
+
+    var id: String { rawValue }
+}
+
+enum ImageExportFormat: String, CaseIterable, Identifiable {
+    case png = "PNG"
+    case jpeg = "JPEG"
+    case tiff = "TIFF"
+
+    var id: String { rawValue }
+    var fileExtension: String { rawValue.lowercased() == "jpeg" ? "jpg" : rawValue.lowercased() }
+
+    var bitmapType: NSBitmapImageRep.FileType {
+        switch self {
+        case .png: .png
+        case .jpeg: .jpeg
+        case .tiff: .tiff
+        }
+    }
+}
+
 @main
 struct AcrobackApp: App {
     @StateObject private var model = EditorModel()
@@ -39,12 +63,16 @@ final class EditorModel: ObservableObject {
     @Published var status = "Open a PDF to begin"
     @Published var selectedAnnotation: PDFAnnotation?
     @Published var history: [HistoryItem] = []
+    @Published var activeSheet: EditorSheet?
+    @Published var textDraft = ""
 
     private struct Snapshot {
         let data: Data
         let description: String
     }
     private var snapshots: [Snapshot] = []
+    private var annotationBeingEdited: PDFAnnotation?
+    private var selectedAnnotationPageIndex: Int?
     weak var pdfView: InteractivePDFView?
 
     var pageCount: Int { document?.pageCount ?? 0 }
@@ -71,6 +99,7 @@ final class EditorModel: ObservableObject {
         snapshots.removeAll()
         history.removeAll()
         selectedAnnotation = nil
+        selectedAnnotationPageIndex = nil
         revision += 1
         status = "\(pdf.pageCount) pages · \(url.lastPathComponent)"
     }
@@ -126,6 +155,7 @@ final class EditorModel: ObservableObject {
         guard let last = snapshots.popLast(), let restored = PDFDocument(data: last.data) else { return }
         document = restored
         selectedAnnotation = nil
+        selectedAnnotationPageIndex = nil
         revision += 1
         if !history.isEmpty { history.removeFirst() }
         status = "Restored before: \(last.description)"
@@ -133,6 +163,10 @@ final class EditorModel: ObservableObject {
 
     func selectPage(_ index: Int) {
         guard let document, index >= 0, index < document.pageCount, let page = document.page(at: index) else { return }
+        if selectedAnnotationPageIndex != index {
+            selectedAnnotation = nil
+            selectedAnnotationPageIndex = nil
+        }
         selectedPage = index
         pdfView?.go(to: page)
     }
@@ -205,33 +239,73 @@ final class EditorModel: ObservableObject {
         let annotation = PDFAnnotation(bounds: box, forType: .freeText, withProperties: nil)
         annotation.contents = text
         annotation.font = NSFont.systemFont(ofSize: 16)
-        annotation.fontColor = .labelColor
+        annotation.fontColor = .black
         annotation.color = .clear
         annotation.border = PDFBorder()
         page.addAnnotation(annotation)
         selectedAnnotation = annotation
+        selectedAnnotationPageIndex = selectedPage
         revision += 1
         status = "Added text annotation · drag it to reposition"
     }
 
     func editSelectedText() {
         guard let annotation = selectedAnnotation else {
-            status = "Click a text annotation in the page first."
+            let selectedText = pdfView?.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            status = selectedText.isEmpty
+                ? "Select a text annotation added in Acroback first."
+                : "That text is embedded in the PDF. Acroback can edit text annotations it adds, but not embedded text yet."
             return
         }
-        let alert = NSAlert()
-        alert.messageText = "Edit annotation text"
-        let field = NSTextField(string: annotation.contents ?? "")
-        field.frame = NSRect(x: 0, y: 0, width: 320, height: 26)
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Update")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard annotation.type == PDFAnnotationSubtype.freeText.rawValue else {
+            status = "Select a text annotation added in Acroback to edit its text."
+            return
+        }
+        annotationBeingEdited = annotation
+        textDraft = annotation.contents ?? ""
+        activeSheet = .editText
+    }
+
+    func saveTextEdit() {
+        guard let annotation = annotationBeingEdited,
+              let document,
+              let pageIndex = selectedAnnotationPageIndex,
+              let page = document.page(at: pageIndex) else { return }
+        let text = textDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            status = "Text cannot be empty."
+            return
+        }
         checkpoint("Edited text annotation")
-        annotation.removeValue(forAnnotationKey: .appearanceDictionary)
-        annotation.contents = field.stringValue
+        let updated = PDFAnnotation(bounds: annotation.bounds, forType: .freeText, withProperties: nil)
+        updated.contents = text
+        updated.font = annotation.font ?? NSFont.systemFont(ofSize: 16)
+        updated.fontColor = annotation.fontColor ?? .black
+        updated.color = annotation.color
+        updated.border = annotation.border
+        page.removeAnnotation(annotation)
+        page.addAnnotation(updated)
+        selectedAnnotation = updated
+        annotationBeingEdited = nil
+        activeSheet = nil
         revision += 1
+        pdfView?.needsDisplay = true
         status = "Updated text annotation"
+    }
+
+    func selectAnnotation(_ annotation: PDFAnnotation?, on page: PDFPage?) {
+        selectedAnnotation = annotation
+        guard let annotation else {
+            selectedAnnotationPageIndex = nil
+            return
+        }
+        if let page, let document {
+            let index = document.index(for: page)
+            selectedAnnotationPageIndex = index == NSNotFound ? nil : index
+        }
+        status = annotation.type == PDFAnnotationSubtype.freeText.rawValue
+            ? "Selected text annotation · choose Edit Text to change it"
+            : "Selected image annotation"
     }
 
     func addImage() {
@@ -255,6 +329,7 @@ final class EditorModel: ObservableObject {
         annotation.contents = url.lastPathComponent
         page.addAnnotation(annotation)
         selectedAnnotation = annotation
+        selectedAnnotationPageIndex = selectedPage
         revision += 1
         status = "Placed image annotation · move it with the arrow controls"
     }
@@ -272,44 +347,29 @@ final class EditorModel: ObservableObject {
 
     func deleteSelectedAnnotation() {
         guard let annotation = selectedAnnotation,
-              let page = document?.page(at: selectedPage) else { return }
+              let pageIndex = selectedAnnotationPageIndex,
+              let page = document?.page(at: pageIndex) else { return }
         checkpoint("Removed annotation")
         page.removeAnnotation(annotation)
         selectedAnnotation = nil
+        selectedAnnotationPageIndex = nil
         revision += 1
         status = "Removed annotation"
     }
 
-    func exportImages() {
+    func presentImageExport() {
         guard let document, document.pageCount > 0 else { return }
-        let alert = NSAlert()
-        alert.messageText = "Export pages as images"
-        let format = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26))
-        format.addItems(withTitles: ["PNG", "JPEG", "TIFF"])
-        let dpi = NSTextField(string: "144")
-        dpi.frame = NSRect(x: 0, y: 0, width: 75, height: 24)
-        let quality = NSSlider(value: 0.9, minValue: 0.1, maxValue: 1.0, target: nil, action: nil)
-        quality.frame = NSRect(x: 0, y: 0, width: 210, height: 24)
-        let exportSelected = NSButton(checkboxWithTitle: "Export selected page only", target: nil, action: nil)
-        let stack = NSStackView(views: [format, label("Resolution (DPI)"), dpi, label("JPEG quality"), quality, exportSelected])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        alert.accessoryView = stack
-        alert.addButton(withTitle: "Choose Folder…")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        activeSheet = .exportImages
+    }
 
-        let folderPanel = NSOpenPanel()
-        folderPanel.canChooseFiles = false
-        folderPanel.canChooseDirectories = true
-        folderPanel.prompt = "Export Here"
-        guard folderPanel.runModal() == .OK, let folder = folderPanel.url else { return }
-        let dpiValue = max(36, min(600, dpi.integerValue))
+    func exportImages(to folder: URL, format: ImageExportFormat, dpi: Int, quality: Double, selectedPageOnly: Bool) {
+        guard let document, document.pageCount > 0 else { return }
+        let didStartAccessing = folder.startAccessingSecurityScopedResource()
+        defer { if didStartAccessing { folder.stopAccessingSecurityScopedResource() } }
+
+        let dpiValue = max(36, min(600, dpi))
         let scale = CGFloat(dpiValue) / 72
-        let type: NSBitmapImageRep.FileType = [.png, .jpeg, .tiff][format.indexOfSelectedItem]
-        let suffix = ["png", "jpg", "tiff"][format.indexOfSelectedItem]
-        let indices: [Int] = exportSelected.state == .on ? [selectedPage] : Array(0..<document.pageCount)
+        let indices: [Int] = selectedPageOnly ? [selectedPage] : Array(0..<document.pageCount)
         do {
             for index in indices {
                 guard let page = document.page(at: index) else { continue }
@@ -318,26 +378,160 @@ final class EditorModel: ObservableObject {
                 let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
                 rep.size = size
                 NSGraphicsContext.saveGraphicsState()
-                let graphicsContext = NSGraphicsContext(bitmapImageRep: rep)
+                let graphicsContext = NSGraphicsContext(bitmapImageRep: rep)!
                 NSGraphicsContext.current = graphicsContext
-                graphicsContext?.imageInterpolation = .high
-                if let context = graphicsContext?.cgContext {
-                    context.scaleBy(x: scale, y: scale)
-                    page.draw(with: .mediaBox, to: context)
-                }
+                graphicsContext.imageInterpolation = .high
+                NSColor.white.setFill()
+                NSRect(origin: .zero, size: size).fill()
+                let context = graphicsContext.cgContext
+                context.scaleBy(x: scale, y: scale)
+                page.draw(with: .mediaBox, to: context)
                 NSGraphicsContext.restoreGraphicsState()
-                let properties: [NSBitmapImageRep.PropertyKey: Any] = [.compressionFactor: quality.doubleValue]
-                guard let data = rep.representation(using: type, properties: properties) else { continue }
-                let output = folder.appendingPathComponent(String(format: "page-%03d.%@", index + 1, suffix))
+                var properties: [NSBitmapImageRep.PropertyKey: Any] = [:]
+                if format == .jpeg { properties[.compressionFactor] = min(1, max(0.1, quality)) }
+                guard let data = rep.representation(using: format.bitmapType, properties: properties) else { continue }
+                let output = folder.appendingPathComponent(String(format: "page-%03d.%@", index + 1, format.fileExtension))
                 try data.write(to: output, options: .atomic)
             }
             status = "Exported \(indices.count) page image(s) to \(folder.lastPathComponent)"
         } catch { status = "Image export failed: \(error.localizedDescription)" }
     }
+}
 
-    private func label(_ text: String) -> NSView {
-        let label = NSTextField(labelWithString: text)
-        return label
+struct ExportImagesSheet: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var format: ImageExportFormat = .png
+    @State private var dpiText = "144"
+    @State private var jpegQuality = 0.9
+    @State private var selectedPageOnly = false
+    @State private var showingFolderPicker = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "photo.stack")
+                    .font(.system(size: 24))
+                    .foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Export Pages as Images").font(.title3.bold())
+                    Text("Choose a format, resolution, and destination.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Form {
+                Picker("Format", selection: $format) {
+                    ForEach(ImageExportFormat.allCases) { value in
+                        Text(value.rawValue).tag(value)
+                    }
+                }
+
+                HStack {
+                    Text("Resolution")
+                    Spacer()
+                    TextField("144", text: $dpiText)
+                        .frame(width: 78)
+                        .multilineTextAlignment(.trailing)
+                        .textFieldStyle(.roundedBorder)
+                    Text("DPI").foregroundStyle(.secondary)
+                }
+
+                if format == .jpeg {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("JPEG Quality")
+                            Spacer()
+                            Text("\(Int(jpegQuality * 100))%")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $jpegQuality, in: 0.4...1.0, step: 0.05)
+                    }
+                }
+
+                Toggle("Export selected page only", isOn: $selectedPageOnly)
+            }
+            .formStyle(.grouped)
+
+            if let errorMessage {
+                Text(errorMessage).font(.callout).foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    model.activeSheet = nil
+                    dismiss()
+                }
+                Button("Choose Folder…") {
+                    guard let value = Int(dpiText), (36...600).contains(value) else {
+                        errorMessage = "Enter a resolution from 36 to 600 DPI."
+                        return
+                    }
+                    errorMessage = nil
+                    showingFolderPicker = true
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(24)
+        .frame(width: 470, height: format == .jpeg ? 430 : 365)
+        .fileImporter(isPresented: $showingFolderPicker, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let folder):
+                model.exportImages(
+                    to: folder,
+                    format: format,
+                    dpi: Int(dpiText) ?? 144,
+                    quality: jpegQuality,
+                    selectedPageOnly: selectedPageOnly
+                )
+                model.activeSheet = nil
+                dismiss()
+            case .failure(let error):
+                errorMessage = "Could not choose a folder: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+struct TextAnnotationEditorSheet: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Edit Text Annotation").font(.title3.bold())
+            Text("This edits text annotations added in Acroback. Text embedded in the original PDF is not directly editable yet.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $model.textDraft)
+                .font(.body)
+                .frame(minHeight: 112)
+                .padding(4)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary, lineWidth: 1))
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    model.activeSheet = nil
+                    dismiss()
+                }
+                Button("Save Changes") {
+                    model.saveTextEdit()
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(model.textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 480, height: 340)
     }
 }
 
@@ -376,6 +570,14 @@ struct ContentView: View {
             .padding(.vertical, 6)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(item: $model.activeSheet) { sheet in
+            switch sheet {
+            case .exportImages:
+                ExportImagesSheet(model: model)
+            case .editText:
+                TextAnnotationEditorSheet(model: model)
+            }
+        }
     }
 
     private var toolbar: some View {
@@ -386,7 +588,7 @@ struct ContentView: View {
             tool("Add Pages", icon: "plus.square.on.square", action: model.appendPDF, disabled: model.document == nil)
             tool("Remove", icon: "trash", action: model.deleteSelectedPage, disabled: model.document == nil || model.pageCount <= 1)
             tool("Rotate", icon: "rotate.right", action: model.rotateSelectedPage, disabled: model.document == nil)
-            tool("Export Images", icon: "photo", action: model.exportImages, disabled: model.document == nil)
+            tool("Export Images", icon: "photo", action: model.presentImageExport, disabled: model.document == nil)
             Divider().frame(height: 24)
             tool("Add Text", icon: "textformat", action: model.addText, disabled: model.document == nil)
             tool("Add Image", icon: "photo.badge.plus", action: model.addImage, disabled: model.document == nil)
@@ -507,7 +709,7 @@ struct PDFCanvas: NSViewRepresentable {
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.backgroundColor = NSColor(calibratedWhite: 0.23, alpha: 1)
-        view.onAnnotationClick = { [weak model] annotation in model?.selectedAnnotation = annotation }
+        view.onAnnotationClick = { [weak model] annotation, page in model?.selectAnnotation(annotation, on: page) }
         view.onPageChange = { [weak model] page in
             guard let model, let document = model.document else { return }
             if let index = document.index(for: page) as Int?, index != NSNotFound { model.selectedPage = index }
@@ -526,16 +728,19 @@ struct PDFCanvas: NSViewRepresentable {
 }
 
 final class InteractivePDFView: PDFView {
-    var onAnnotationClick: ((PDFAnnotation?) -> Void)?
+    var onAnnotationClick: ((PDFAnnotation?, PDFPage?) -> Void)?
     var onPageChange: ((PDFPage) -> Void)?
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if let page = page(for: point, nearest: false) {
             let pagePoint = convert(point, to: page)
-            onAnnotationClick?(page.annotation(at: pagePoint))
+            let annotation = page.annotations.reversed().first {
+                $0.bounds.insetBy(dx: -3, dy: -3).contains(pagePoint)
+            }
+            onAnnotationClick?(annotation, page)
             onPageChange?(page)
-        } else { onAnnotationClick?(nil) }
+        } else { onAnnotationClick?(nil, nil) }
         super.mouseDown(with: event)
     }
 }
