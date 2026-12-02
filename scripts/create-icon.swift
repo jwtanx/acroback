@@ -50,61 +50,39 @@ func makeIcon(size: Int) throws -> Data {
     context.clip()
 
     let gradientColors = [
-        color(0.58, 0.04, 0.10).cgColor,
-        color(0.88, 0.09, 0.13).cgColor,
-        color(0.96, 0.25, 0.17).cgColor
+        color(0.99, 0.99, 0.98).cgColor,
+        color(0.91, 0.92, 0.91).cgColor
     ] as CFArray
-    let locations: [CGFloat] = [0, 0.56, 1]
+    let locations: [CGFloat] = [0, 1]
     guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: gradientColors, locations: locations) else {
         throw NSError(domain: "AcrobackIcon", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create icon gradient"])
     }
-    context.drawLinearGradient(gradient, start: CGPoint(x: 100, y: 940), end: CGPoint(x: 940, y: 80), options: [])
+    context.drawLinearGradient(gradient, start: CGPoint(x: 80, y: 940), end: CGPoint(x: 930, y: 70), options: [])
 
-    // A subtle highlight gives the red tile depth while keeping the mark legible at small sizes.
-    context.setFillColor(color(1, 1, 1, 0.07).cgColor)
-    context.fillEllipse(in: CGRect(x: -150, y: 670, width: 690, height: 500))
+    // Three offset ribbons form a compact, abstract knot with an open center.
+    // The shape avoids literal page imagery and remains legible at Finder icon sizes.
+    let ink = color(0.075, 0.085, 0.09)
+    for angle in [CGFloat(0), 120, 240] {
+        context.saveGState()
+        context.translateBy(x: 512, y: 512)
+        context.rotate(by: angle * .pi / 180)
 
-    let page = NSBezierPath(roundedRect: CGRect(x: 194, y: 124, width: 636, height: 776), xRadius: 54, yRadius: 54)
-    let pageShadow = NSShadow()
-    pageShadow.shadowColor = color(0.19, 0.015, 0.035, 0.28)
-    pageShadow.shadowBlurRadius = 28
-    pageShadow.shadowOffset = NSSize(width: 0, height: -12)
-    pageShadow.set()
-    color(1, 0.995, 0.98).setFill()
-    page.fill()
-    NSShadow().set()
+        let ribbon = NSBezierPath()
+        ribbon.lineWidth = 82
+        ribbon.lineCapStyle = .round
+        ribbon.lineJoinStyle = .round
+        ribbon.move(to: NSPoint(x: -24, y: 158))
+        ribbon.curve(to: NSPoint(x: 180, y: 14), controlPoint1: NSPoint(x: 10, y: 218), controlPoint2: NSPoint(x: 218, y: 166))
+        ribbon.curve(to: NSPoint(x: 48, y: -176), controlPoint1: NSPoint(x: 142, y: -78), controlPoint2: NSPoint(x: 98, y: -186))
+        ink.setStroke()
+        ribbon.stroke()
 
-    // Folded page corner, distinct from Adobe's ribbon mark.
-    let fold = NSBezierPath()
-    fold.move(to: NSPoint(x: 666, y: 900))
-    fold.line(to: NSPoint(x: 830, y: 736))
-    fold.line(to: NSPoint(x: 666, y: 736))
-    fold.close()
-    color(0.91, 0.90, 0.90).setFill()
-    fold.fill()
-
-    let title = "PDF" as NSString
-    let titleAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 182, weight: .heavy),
-        .foregroundColor: color(0.78, 0.055, 0.115)
-    ]
-    let titleSize = title.size(withAttributes: titleAttributes)
-    title.draw(at: NSPoint(x: (1024 - titleSize.width) / 2, y: 506), withAttributes: titleAttributes)
-
-    let lineSpecs: [(CGFloat, CGFloat, NSColor)] = [
-        (324, 418, color(0.88, 0.16, 0.18)),
-        (382, 438, color(0.80, 0.81, 0.83)),
-        (440, 322, color(0.80, 0.81, 0.83))
-    ]
-    for (y, width, strokeColor) in lineSpecs {
-        let line = NSBezierPath()
-        line.lineWidth = 24
-        line.lineCapStyle = .round
-        line.move(to: NSPoint(x: 300, y: y))
-        line.line(to: NSPoint(x: 300 + width, y: y))
-        strokeColor.setStroke()
-        line.stroke()
+        context.restoreGState()
     }
+
+    // A small warm accent anchors the otherwise monochrome mark.
+    context.setFillColor(color(0.86, 0.16, 0.19).cgColor)
+    context.fillEllipse(in: CGRect(x: 482, y: 482, width: 60, height: 60))
 
     NSGraphicsContext.restoreGraphicsState()
     guard let png = bitmap.representation(using: .png, properties: [:]) else {
