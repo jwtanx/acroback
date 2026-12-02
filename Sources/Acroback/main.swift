@@ -8,6 +8,7 @@ enum EditorSheet: String, Identifiable {
     case exportImages
     case addText
     case editText
+    case signature
 
     var id: String { rawValue }
 }
@@ -27,6 +28,59 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
         case .tiff: .tiff
         }
     }
+}
+
+struct SignaturePoint: Codable {
+    var x: CGFloat
+    var y: CGFloat
+}
+
+struct SignatureStroke: Codable, Identifiable {
+    var id = UUID()
+    var points: [SignaturePoint]
+}
+
+struct SavedSignature: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var strokes: [SignatureStroke]
+}
+
+private func renderSignature(_ strokes: [SignatureStroke]) -> CGImage? {
+    let width = 1440
+    let height = 420
+    guard strokes.contains(where: { !$0.points.isEmpty }),
+          let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ) else { return nil }
+
+    context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+    context.setStrokeColor(NSColor.black.cgColor)
+    context.setFillColor(NSColor.black.cgColor)
+    context.setLineWidth(14)
+    context.setLineCap(.round)
+    context.setLineJoin(.round)
+
+    for stroke in strokes where !stroke.points.isEmpty {
+        let points = stroke.points.map {
+            CGPoint(x: CGFloat($0.x) * CGFloat(width), y: (1 - CGFloat($0.y)) * CGFloat(height))
+        }
+        if points.count == 1, let point = points.first {
+            context.fillEllipse(in: CGRect(x: point.x - 7, y: point.y - 7, width: 14, height: 14))
+        } else {
+            let path = CGMutablePath()
+            path.addLines(between: points)
+            context.addPath(path)
+            context.strokePath()
+        }
+    }
+    return context.makeImage()
 }
 
 private func isFreeTextAnnotation(_ annotation: PDFAnnotation) -> Bool {
@@ -110,6 +164,11 @@ struct AcrobackApp: App {
                 Button("Save") { model.save() }
                     .keyboardShortcut("s", modifiers: .command)
                     .disabled(model.document == nil)
+                Button("Save As…") { model.saveAs() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    .disabled(model.document == nil)
+                Button("Add Signature…") { model.presentSignatureSheet() }
+                    .disabled(model.document == nil)
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { model.undo() }
@@ -136,6 +195,7 @@ final class EditorModel: ObservableObject {
     @Published var textIsBold = false
     @Published var textIsItalic = false
     @Published var textColor = Color.black
+    @Published private(set) var savedSignatures: [SavedSignature] = []
 
     let fontFamilies = ["System", "Helvetica Neue", "Avenir Next", "Georgia", "Times New Roman", "Courier New"]
 
@@ -151,6 +211,87 @@ final class EditorModel: ObservableObject {
     private var embeddedTextBeingEdited: String?
     private var embeddedTextPageIndex: Int?
     weak var pdfView: InteractivePDFView?
+
+    init() {
+        loadSavedSignatures()
+    }
+
+    private var signatureLibraryURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Acroback", isDirectory: true)
+            .appendingPathComponent("signatures.json")
+    }
+
+    private func loadSavedSignatures() {
+        guard let url = signatureLibraryURL,
+              let data = try? Data(contentsOf: url),
+              let signatures = try? JSONDecoder().decode([SavedSignature].self, from: data) else { return }
+        savedSignatures = signatures
+    }
+
+    @discardableResult
+    func saveSignature(name: String, strokes: [SignatureStroke]) -> SavedSignature? {
+        let signatureName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !signatureName.isEmpty, strokes.contains(where: { !$0.points.isEmpty }),
+              let url = signatureLibraryURL else {
+            status = "Draw a signature and give it a name before saving."
+            return nil
+        }
+
+        let signature = SavedSignature(name: signatureName, strokes: strokes)
+        var updated = savedSignatures
+        updated.append(signature)
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let data = try JSONEncoder().encode(updated)
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            savedSignatures = updated
+            status = "Saved signature for reuse on this Mac"
+            return signature
+        } catch {
+            status = "Could not save signature: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func presentSignatureSheet() {
+        guard document?.page(at: selectedPage) != nil else { return }
+        activeSheet = .signature
+    }
+
+    @discardableResult
+    func placeSignature(strokes: [SignatureStroke], name: String) -> Bool {
+        guard let document, let page = document.page(at: selectedPage),
+              let image = renderSignature(strokes) else {
+            status = "Choose a saved signature or draw one first."
+            return false
+        }
+        let pageBounds = page.bounds(for: .mediaBox)
+        let imageSize = CGSize(width: image.width, height: image.height)
+        let factor = min(pageBounds.width * 0.32 / imageSize.width, pageBounds.height * 0.12 / imageSize.height)
+        let size = CGSize(width: imageSize.width * factor, height: imageSize.height * factor)
+        let bounds = CGRect(
+            x: pageBounds.midX - size.width / 2,
+            y: pageBounds.minY + pageBounds.height * 0.14,
+            width: size.width,
+            height: size.height
+        )
+        checkpoint("Added signature")
+        let annotation = ImagePDFAnnotation(bounds: bounds, image: image)
+        annotation.contents = "Signature · \(name)"
+        page.addAnnotation(annotation)
+        selectedAnnotation = annotation
+        selectedAnnotationPageIndex = selectedPage
+        activeSheet = nil
+        revision += 1
+        status = "Placed signature · drag it to position and resize"
+        return true
+    }
 
     var pageCount: Int { document?.pageCount ?? 0 }
     var canUndo: Bool { !snapshots.isEmpty }
@@ -215,6 +356,7 @@ final class EditorModel: ObservableObject {
         guard let document else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
+        panel.directoryURL = fileURL?.deletingLastPathComponent()
         panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + " copy.pdf"
         guard panel.runModal() == .OK, let url = panel.url,
               let data = document.dataRepresentation() else { return }
@@ -223,8 +365,8 @@ final class EditorModel: ObservableObject {
             fileURL = url
             sourcePDFData = data
             hasAppChangesSinceSource = false
-            status = "Exported \(url.lastPathComponent)"
-        } catch { status = "Export failed: \(error.localizedDescription)" }
+            status = "Saved copy as \(url.lastPathComponent)"
+        } catch { status = "Save As failed: \(error.localizedDescription)" }
     }
 
     func checkpoint(_ description: String) {
@@ -580,18 +722,7 @@ final class EditorModel: ObservableObject {
         selectedAnnotation = annotation
         selectedAnnotationPageIndex = selectedPage
         revision += 1
-        status = "Placed image annotation · move it with the arrow controls"
-    }
-
-    func moveSelectedAnnotation(dx: CGFloat, dy: CGFloat) {
-        guard let annotation = selectedAnnotation else {
-            status = "Click an annotation to select it, then use the move controls."
-            return
-        }
-        checkpoint("Moved annotation")
-        annotation.bounds = annotation.bounds.offsetBy(dx: dx, dy: dy)
-        revision += 1
-        status = "Moved selected annotation"
+        status = "Placed image annotation · drag it to position and resize"
     }
 
     func deleteSelectedAnnotation() {
@@ -748,6 +879,183 @@ struct ExportImagesSheet: View {
     }
 }
 
+struct SignatureSheet: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var strokes: [SignatureStroke] = []
+    @State private var signatureName = "My Signature"
+    @State private var selectedSavedSignatureID: UUID?
+
+    private var selectedSavedSignature: SavedSignature? {
+        model.savedSignatures.first { $0.id == selectedSavedSignatureID }
+    }
+
+    private var canPlaceSignature: Bool {
+        !strokes.isEmpty || selectedSavedSignature != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "signature")
+                    .font(.system(size: 24))
+                    .foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Add Signature").font(.title3.bold())
+                    Text("Draw a signature, save it on this Mac, and place it on page \(model.selectedPage + 1).")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack {
+                Text("Draw your signature").font(.headline)
+                Spacer()
+                Button("Clear") {
+                    strokes.removeAll()
+                    selectedSavedSignatureID = nil
+                }
+                .disabled(strokes.isEmpty)
+            }
+
+            SignaturePad(strokes: $strokes) {
+                selectedSavedSignatureID = nil
+            }
+            .frame(height: 150)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary, lineWidth: 1))
+
+            HStack(spacing: 10) {
+                TextField("Signature name", text: $signatureName)
+                    .textFieldStyle(.roundedBorder)
+                Button("Save for Later") {
+                    if let saved = model.saveSignature(name: signatureName, strokes: strokes) {
+                        selectedSavedSignatureID = saved.id
+                    }
+                }
+                .disabled(strokes.isEmpty || signatureName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if !model.savedSignatures.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Saved on this Mac").font(.headline)
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            ForEach(model.savedSignatures) { signature in
+                                Button {
+                                    strokes.removeAll()
+                                    signatureName = signature.name
+                                    selectedSavedSignatureID = signature.id
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        SignatureInk(strokes: signature.strokes)
+                                            .frame(width: 116, height: 38)
+                                        Text(signature.name)
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(8)
+                                    .frame(width: 136, height: 66)
+                                    .background(selectedSavedSignatureID == signature.id ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(selectedSavedSignatureID == signature.id ? Color.accentColor : .clear, lineWidth: 1.5))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(height: 72)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    model.activeSheet = nil
+                    dismiss()
+                }
+                Button("Place on PDF") {
+                    let signatureStrokes = strokes.isEmpty ? (selectedSavedSignature?.strokes ?? []) : strokes
+                    let name = selectedSavedSignature?.name ?? signatureName
+                    if model.placeSignature(strokes: signatureStrokes, name: name) { dismiss() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(!canPlaceSignature)
+            }
+        }
+        .padding(24)
+        .frame(width: 560)
+    }
+}
+
+private struct SignaturePad: View {
+    @Binding var strokes: [SignatureStroke]
+    var onBeginDrawing: () -> Void
+    @State private var currentPoints: [SignaturePoint] = []
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                Color.white
+                SignatureInk(strokes: strokes + (currentPoints.isEmpty ? [] : [SignatureStroke(points: currentPoints)]))
+                if strokes.isEmpty && currentPoints.isEmpty {
+                    Text("Draw with your mouse or trackpad")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let width = max(1, geometry.size.width)
+                        let height = max(1, geometry.size.height)
+                        let point = SignaturePoint(
+                            x: min(1, max(0, value.location.x / width)),
+                            y: min(1, max(0, value.location.y / height))
+                        )
+                        if currentPoints.isEmpty {
+                            onBeginDrawing()
+                            currentPoints = [point]
+                        } else if let last = currentPoints.last {
+                            let dx = point.x - last.x
+                            let dy = point.y - last.y
+                            if dx * dx + dy * dy > 0.00001 { currentPoints.append(point) }
+                        }
+                    }
+                    .onEnded { _ in
+                        if !currentPoints.isEmpty { strokes.append(SignatureStroke(points: currentPoints)) }
+                        currentPoints.removeAll()
+                    }
+            )
+        }
+    }
+}
+
+private struct SignatureInk: View {
+    let strokes: [SignatureStroke]
+
+    var body: some View {
+        Canvas { context, size in
+            let lineWidth = max(2, size.height * 0.045)
+            for stroke in strokes where !stroke.points.isEmpty {
+                let points = stroke.points.map {
+                    CGPoint(x: CGFloat($0.x) * size.width, y: CGFloat($0.y) * size.height)
+                }
+                if points.count == 1, let point = points.first {
+                    let dot = CGRect(x: point.x - lineWidth / 2, y: point.y - lineWidth / 2, width: lineWidth, height: lineWidth)
+                    context.fill(Path(ellipseIn: dot), with: .color(.black))
+                } else {
+                    var path = Path()
+                    path.addLines(points)
+                    context.stroke(path, with: .color(.black), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+                }
+            }
+        }
+    }
+}
+
 struct TextAnnotationEditorSheet: View {
     @ObservedObject var model: EditorModel
     @Environment(\.dismiss) private var dismiss
@@ -899,6 +1207,8 @@ struct ContentView: View {
                 AddTextSheet(model: model)
             case .editText:
                 TextAnnotationEditorSheet(model: model)
+            case .signature:
+                SignatureSheet(model: model)
             }
         }
     }
@@ -907,6 +1217,7 @@ struct ContentView: View {
         HStack(spacing: 8) {
             tool("Open", icon: "doc", action: model.openPDF)
             tool("Save", icon: "square.and.arrow.down", action: model.save, disabled: model.document == nil)
+            tool("Save As", icon: "doc.on.doc", action: model.saveAs, disabled: model.document == nil)
             Divider().frame(height: 24)
             tool("Add Pages", icon: "plus.square.on.square", action: model.appendPDF, disabled: model.document == nil)
             tool("Remove", icon: "trash", action: model.deleteSelectedPage, disabled: model.document == nil || model.pageCount <= 1)
@@ -915,11 +1226,8 @@ struct ContentView: View {
             Divider().frame(height: 24)
             tool("Add Text", icon: "textformat", action: model.addText, disabled: model.document == nil)
             tool("Add Image", icon: "photo.badge.plus", action: model.addImage, disabled: model.document == nil)
+            tool("Sign", icon: "signature", action: model.presentSignatureSheet, disabled: model.document == nil)
             tool("Edit Text", icon: "pencil", action: model.editSelectedText, disabled: model.document == nil)
-            moveButton("arrow.left", dx: -4, dy: 0)
-            moveButton("arrow.right", dx: 4, dy: 0)
-            moveButton("arrow.up", dx: 0, dy: 4)
-            moveButton("arrow.down", dx: 0, dy: -4)
             Spacer(minLength: 0)
             tool("Undo", icon: "arrow.uturn.backward", action: model.undo, disabled: !model.canUndo)
         }
@@ -936,13 +1244,6 @@ struct ContentView: View {
         .controlSize(.small)
         .disabled(disabled)
         .help(title)
-    }
-
-    private func moveButton(_ icon: String, dx: CGFloat, dy: CGFloat) -> some View {
-        Button { model.moveSelectedAnnotation(dx: dx, dy: dy) } label: { Image(systemName: icon) }
-            .buttonStyle(.borderless).controlSize(.small)
-            .disabled(model.document == nil)
-            .help("Nudge selected annotation")
     }
 
     private var welcome: some View {
@@ -1100,21 +1401,31 @@ final class InteractivePDFView: PDFView {
     func updateSelection(_ annotation: PDFAnnotation?, on page: PDFPage?) {
         selectedAnnotation = annotation
         selectedPage = annotation == nil ? nil : page
-        selectionOverlay.canvas = self
-        selectionOverlay.autoresizingMask = [.width, .height]
-        if selectionOverlay.superview == nil {
-            addSubview(selectionOverlay, positioned: .above, relativeTo: nil)
-        }
-        selectionOverlay.frame = bounds
-        addSubview(selectionOverlay, positioned: .above, relativeTo: nil)
-        selectionOverlay.needsDisplay = true
+        if let page { annotationsChanged(on: page) }
+        attachSelectionOverlay()
     }
 
     override func layout() {
         super.layout()
-        if selectionOverlay.superview != nil {
-            selectionOverlay.frame = bounds
+        attachSelectionOverlay()
+    }
+
+    private func attachSelectionOverlay() {
+        guard let documentView else { return }
+        // The document view scrolls with the page, so the selection chrome follows it.
+        selectionOverlay.canvas = self
+        selectionOverlay.autoresizingMask = [.width, .height]
+        if selectionOverlay.superview !== documentView {
+            selectionOverlay.removeFromSuperview()
+            documentView.addSubview(selectionOverlay, positioned: .above, relativeTo: nil)
         }
+        selectionOverlay.frame = documentView.bounds
+        selectionOverlay.needsDisplay = true
+    }
+
+    private func invalidateSelectedPage() {
+        needsDisplay = true
+        selectionOverlay.needsDisplay = true
     }
 
     fileprivate func drawSelectionOverlay(in overlay: NSView) {
@@ -1198,7 +1509,7 @@ final class InteractivePDFView: PDFView {
             onPageChange?(page)
             selectedAnnotation = annotation
             selectedPage = page
-            selectionOverlay.needsDisplay = true
+            invalidateSelectedPage()
             if event.clickCount >= 2, isFreeTextAnnotation(annotation) {
                 onAnnotationDoubleClick?(annotation, page)
                 annotationDrag = nil
@@ -1217,12 +1528,12 @@ final class InteractivePDFView: PDFView {
             onPageChange?(page)
             selectedAnnotation = nil
             selectedPage = nil
-            selectionOverlay.needsDisplay = true
+            invalidateSelectedPage()
         } else {
             onAnnotationClick?(nil, nil)
             selectedAnnotation = nil
             selectedPage = nil
-            selectionOverlay.needsDisplay = true
+            invalidateSelectedPage()
         }
         annotationDrag = nil
         super.mouseDown(with: event)
@@ -1266,8 +1577,7 @@ final class InteractivePDFView: PDFView {
         drag.didMove = true
         annotationDrag = drag
         annotationsChanged(on: drag.page)
-        selectionOverlay.needsDisplay = true
-        needsDisplay = true
+        invalidateSelectedPage()
     }
 
     override func mouseUp(with event: NSEvent) {
