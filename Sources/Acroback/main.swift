@@ -35,6 +35,64 @@ private func isFreeTextAnnotation(_ annotation: PDFAnnotation) -> Bool {
     return annotation.type == typeName
 }
 
+private func readableText(for selection: PDFSelection, on page: PDFPage) -> String? {
+    guard let pageText = page.string, !pageText.isEmpty else { return nil }
+
+    let selectedLines = selection.selectionsByLine()
+        .map { $0.bounds(for: page) }
+        .filter { !$0.isNull && !$0.isEmpty }
+        .sorted {
+            if abs($0.midY - $1.midY) > 0.5 { return $0.midY > $1.midY }
+            return $0.minX < $1.minX
+        }
+    guard !selectedLines.isEmpty else { return nil }
+
+    let source = pageText as NSString
+    var matchesByLine = Array(repeating: [NSRange](), count: selectedLines.count)
+    var location = 0
+
+    while location < source.length {
+        let characterRange = source.rangeOfComposedCharacterSequence(at: location)
+        let character = source.substring(with: characterRange)
+        let nextLocation = characterRange.location + characterRange.length
+        location = nextLocation
+
+        guard !character.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let characterSelection = page.selection(for: characterRange) else { continue }
+        let characterBounds = characterSelection.bounds(for: page)
+        guard !characterBounds.isNull, !characterBounds.isEmpty else { continue }
+
+        var bestLineIndex: Int?
+        var bestOverlap = 0.0
+        for (lineIndex, lineBounds) in selectedLines.enumerated() {
+            let overlap = characterBounds.intersection(lineBounds)
+            guard !overlap.isNull, !overlap.isEmpty else { continue }
+            let horizontalCoverage = overlap.width / characterBounds.width
+            let verticalCoverage = overlap.height / characterBounds.height
+            guard horizontalCoverage >= 0.35, verticalCoverage >= 0.35 else { continue }
+            let score = horizontalCoverage * verticalCoverage
+            if score > bestOverlap {
+                bestOverlap = score
+                bestLineIndex = lineIndex
+            }
+        }
+        if let bestLineIndex {
+            matchesByLine[bestLineIndex].append(characterRange)
+        }
+    }
+
+    let recoveredLines = matchesByLine.compactMap { ranges -> String? in
+        guard let first = ranges.map(\.location).min(),
+              let end = ranges.map({ $0.location + $0.length }).max(),
+              end > first else { return nil }
+        let value = source.substring(with: NSRange(location: first, length: end - first))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+    guard !recoveredLines.isEmpty else { return nil }
+    return recoveredLines.joined(separator: "\n")
+}
+
 @main
 struct AcrobackApp: App {
     @StateObject private var model = EditorModel()
@@ -311,7 +369,7 @@ final class EditorModel: ObservableObject {
             embeddedTextBeingEdited = selectedText
             embeddedTextPageIndex = pageIndex
             annotationBeingEdited = nil
-            textDraft = selectedText
+            textDraft = readableText(for: selection, on: page) ?? selectedText
             if let attributed = selection.attributedString, attributed.length > 0,
                let font = attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont {
                 loadDraftStyle(font: font, color: attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
