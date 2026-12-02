@@ -29,6 +29,12 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
     }
 }
 
+private func isFreeTextAnnotation(_ annotation: PDFAnnotation) -> Bool {
+    let subtype = PDFAnnotationSubtype.freeText.rawValue
+    let typeName = subtype.hasPrefix("/") ? String(subtype.dropFirst()) : subtype
+    return annotation.type == typeName
+}
+
 @main
 struct AcrobackApp: App {
     @StateObject private var model = EditorModel()
@@ -313,7 +319,7 @@ final class EditorModel: ObservableObject {
             activeSheet = .editText
             return
         }
-        guard annotation.type == PDFAnnotationSubtype.freeText.rawValue else {
+        guard isFreeTextAnnotation(annotation) else {
             status = "Select a text annotation added in Acroback to edit its text."
             return
         }
@@ -474,7 +480,7 @@ final class EditorModel: ObservableObject {
             let index = document.index(for: page)
             selectedAnnotationPageIndex = index == NSNotFound ? nil : index
         }
-        status = annotation.type == PDFAnnotationSubtype.freeText.rawValue
+        status = isFreeTextAnnotation(annotation)
             ? "Selected text · double-click or choose Edit Text; drag handles to resize"
             : "Selected image annotation"
     }
@@ -1135,7 +1141,7 @@ final class InteractivePDFView: PDFView {
             selectedAnnotation = annotation
             selectedPage = page
             selectionOverlay.needsDisplay = true
-            if event.clickCount >= 2, annotation.type == PDFAnnotationSubtype.freeText.rawValue {
+            if event.clickCount >= 2, isFreeTextAnnotation(annotation) {
                 onAnnotationDoubleClick?(annotation, page)
                 annotationDrag = nil
                 return
