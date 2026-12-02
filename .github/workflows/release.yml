@@ -1,0 +1,25 @@
+name: Build and publish macOS DMG
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build-dmg:
+    name: Build DMG and attach to release
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build app and DMG
+        run: APP_VERSION="${GITHUB_REF_NAME#v}" ./scripts/build-dmg.sh
+
+      - name: Attach DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/Acroback-*.dmg --clobber
