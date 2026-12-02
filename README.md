@@ -11,7 +11,7 @@ Acroback is a native macOS PDF workspace built with SwiftUI, AppKit, and PDFKit.
 - Add editable text annotations and place image annotations; select, nudge, and remove annotations, then undo edits.
 - Keep a visible recent edit history and restore the document to the state before the last action.
 - macOS menu shortcuts for opening, saving, and undoing.
-- A custom abstract monochrome ribbon icon with a red accent is embedded in the app bundle included in the DMG.
+- An abstract black line-stack mark is authored as SVG and embedded in the app bundle included in the DMG.
 
 ## PDF editing limits
 

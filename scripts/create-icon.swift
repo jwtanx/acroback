@@ -1,10 +1,15 @@
 import AppKit
 import Foundation
 
-let outputPath = CommandLine.arguments.dropFirst().first ?? "Acroback.icns"
-let outputURL = URL(fileURLWithPath: outputPath)
+let scriptRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+let outputURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "Acroback.icns")
 let iconsetURL = outputURL.deletingPathExtension().appendingPathExtension("iconset")
+let sourceURL = scriptRoot.appendingPathComponent("assets/Acroback.svg")
 let fileManager = FileManager.default
+
+guard let vectorIcon = NSImage(contentsOf: sourceURL) else {
+    throw NSError(domain: "AcrobackIcon", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not load \(sourceURL.path)"])
+}
 
 try? fileManager.removeItem(at: iconsetURL)
 try fileManager.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
@@ -17,11 +22,7 @@ let iconSizes: [(String, Int)] = [
     ("icon_512x512.png", 512), ("icon_512x512@2x.png", 1024)
 ]
 
-func color(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat, _ alpha: CGFloat = 1) -> NSColor {
-    NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
-}
-
-func makeIcon(size: Int) throws -> Data {
+for (name, size) in iconSizes {
     guard let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: size,
@@ -34,65 +35,28 @@ func makeIcon(size: Int) throws -> Data {
         bytesPerRow: 0,
         bitsPerPixel: 0
     ), let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else {
-        throw NSError(domain: "AcrobackIcon", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create icon bitmap"])
+        throw NSError(domain: "AcrobackIcon", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create \(size)px icon bitmap"])
     }
 
+    bitmap.size = NSSize(width: size, height: size)
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = graphics
     graphics.imageInterpolation = .high
-    let context = graphics.cgContext
-    let scale = CGFloat(size) / 1024
-    context.scaleBy(x: scale, y: scale)
-
-    let canvas = CGRect(x: 0, y: 0, width: 1024, height: 1024)
-    let background = CGPath(roundedRect: canvas.insetBy(dx: 12, dy: 12), cornerWidth: 220, cornerHeight: 220, transform: nil)
-    context.addPath(background)
-    context.clip()
-
-    let gradientColors = [
-        color(0.99, 0.99, 0.98).cgColor,
-        color(0.91, 0.92, 0.91).cgColor
-    ] as CFArray
-    let locations: [CGFloat] = [0, 1]
-    guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: gradientColors, locations: locations) else {
-        throw NSError(domain: "AcrobackIcon", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create icon gradient"])
-    }
-    context.drawLinearGradient(gradient, start: CGPoint(x: 80, y: 940), end: CGPoint(x: 930, y: 70), options: [])
-
-    // Three offset ribbons form a compact, abstract knot with an open center.
-    // The shape avoids literal page imagery and remains legible at Finder icon sizes.
-    let ink = color(0.075, 0.085, 0.09)
-    for angle in [CGFloat(0), 120, 240] {
-        context.saveGState()
-        context.translateBy(x: 512, y: 512)
-        context.rotate(by: angle * .pi / 180)
-
-        let ribbon = NSBezierPath()
-        ribbon.lineWidth = 82
-        ribbon.lineCapStyle = .round
-        ribbon.lineJoinStyle = .round
-        ribbon.move(to: NSPoint(x: -24, y: 158))
-        ribbon.curve(to: NSPoint(x: 180, y: 14), controlPoint1: NSPoint(x: 10, y: 218), controlPoint2: NSPoint(x: 218, y: 166))
-        ribbon.curve(to: NSPoint(x: 48, y: -176), controlPoint1: NSPoint(x: 142, y: -78), controlPoint2: NSPoint(x: 98, y: -186))
-        ink.setStroke()
-        ribbon.stroke()
-
-        context.restoreGState()
-    }
-
-    // A small warm accent anchors the otherwise monochrome mark.
-    context.setFillColor(color(0.86, 0.16, 0.19).cgColor)
-    context.fillEllipse(in: CGRect(x: 482, y: 482, width: 60, height: 60))
-
+    NSColor.white.setFill()
+    NSRect(x: 0, y: 0, width: size, height: size).fill()
+    vectorIcon.draw(
+        in: NSRect(x: 0, y: 0, width: size, height: size),
+        from: NSRect(origin: .zero, size: vectorIcon.size),
+        operation: .sourceOver,
+        fraction: 1,
+        respectFlipped: false,
+        hints: [.interpolation: NSImageInterpolation.high]
+    )
     NSGraphicsContext.restoreGraphicsState()
-    guard let png = bitmap.representation(using: .png, properties: [:]) else {
-        throw NSError(domain: "AcrobackIcon", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not encode icon PNG"])
-    }
-    return png
-}
 
-for (name, size) in iconSizes {
-    let png = try makeIcon(size: size)
+    guard let png = bitmap.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "AcrobackIcon", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not encode \(name)"])
+    }
     try png.write(to: iconsetURL.appendingPathComponent(name), options: .atomic)
 }
 
@@ -106,4 +70,4 @@ guard process.terminationStatus == 0 else {
 }
 
 try? fileManager.removeItem(at: iconsetURL)
-print("Created \(outputURL.path)")
+print("Created \(outputURL.path) from \(sourceURL.lastPathComponent)")
