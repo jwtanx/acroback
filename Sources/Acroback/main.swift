@@ -284,7 +284,7 @@ final class EditorModel: ObservableObject {
         selectedAnnotationPageIndex = selectedPage
         revision += 1
         activeSheet = nil
-        status = "Added text · drag it to reposition"
+        status = "Added text · double-click to edit, drag a handle to resize"
     }
 
     func editSelectedText() {
@@ -475,22 +475,22 @@ final class EditorModel: ObservableObject {
             selectedAnnotationPageIndex = index == NSNotFound ? nil : index
         }
         status = annotation.type == PDFAnnotationSubtype.freeText.rawValue
-            ? "Selected text annotation · choose Edit Text to change it"
+            ? "Selected text · double-click or choose Edit Text; drag handles to resize"
             : "Selected image annotation"
     }
 
     func annotationDragBegan() {
-        checkpoint("Moved annotation")
+        checkpoint("Adjusted annotation")
     }
 
-    func annotationDragEnded(_ annotation: PDFAnnotation, on page: PDFPage) {
+    func annotationDragEnded(_ annotation: PDFAnnotation, on page: PDFPage, resized: Bool) {
         selectedAnnotation = annotation
         if let document {
             let index = document.index(for: page)
             selectedAnnotationPageIndex = index == NSNotFound ? nil : index
         }
         revision += 1
-        status = "Moved selected annotation"
+        status = resized ? "Resized selected annotation" : "Moved selected annotation"
     }
 
     func addImage() {
@@ -693,7 +693,7 @@ struct TextAnnotationEditorSheet: View {
             Text(model.isEditingEmbeddedText ? "Edit PDF Text" : "Edit Text").font(.title3.bold())
             Text(model.isEditingEmbeddedText
                  ? "Replaces the selected PDF text in place. The original position, size, and color are kept; Helvetica is used if the embedded font lacks replacement characters."
-                 : "Change the text and its appearance. Drag it on the page to reposition it.")
+                 : "Change the text and style here. Double-click the text to edit it; drag the outline to move or resize it.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -734,7 +734,7 @@ struct AddTextSheet: View {
                 Image(systemName: "textformat").font(.system(size: 23)).foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Add Text").font(.title3.bold())
-                    Text("Place editable text on page \(model.selectedPage + 1), then drag it into position.")
+                    Text("Place text on page \(model.selectedPage + 1). Select it to edit, then drag the outline or handles to move and resize it.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -969,14 +969,21 @@ struct PDFCanvas: NSViewRepresentable {
         view.displayDirection = .vertical
         view.backgroundColor = NSColor(calibratedWhite: 0.23, alpha: 1)
         view.onAnnotationClick = { [weak model] annotation, page in model?.selectAnnotation(annotation, on: page) }
+        view.onAnnotationDoubleClick = { [weak model] annotation, page in
+            model?.selectAnnotation(annotation, on: page)
+            model?.editSelectedText()
+        }
         view.onAnnotationDragBegan = { [weak model] in model?.annotationDragBegan() }
-        view.onAnnotationDragEnded = { [weak model] annotation, page in model?.annotationDragEnded(annotation, on: page) }
+        view.onAnnotationDragEnded = { [weak model] annotation, page, resized in
+            model?.annotationDragEnded(annotation, on: page, resized: resized)
+        }
         view.onPageChange = { [weak model] page in
             guard let model, let document = model.document else { return }
             if let index = document.index(for: page) as Int?, index != NSNotFound { model.selectedPage = index }
         }
         model.pdfView = view
         view.document = model.document
+        view.updateSelection(model.selectedAnnotation, on: model.selectedAnnotation?.page)
         return view
     }
 
@@ -984,32 +991,123 @@ struct PDFCanvas: NSViewRepresentable {
         if nsView.document !== model.document {
             nsView.document = model.document
         }
+        nsView.updateSelection(model.selectedAnnotation, on: model.selectedAnnotation?.page)
         nsView.needsDisplay = true
     }
 }
 
 final class InteractivePDFView: PDFView {
     var onAnnotationClick: ((PDFAnnotation?, PDFPage?) -> Void)?
+    var onAnnotationDoubleClick: ((PDFAnnotation, PDFPage) -> Void)?
     var onAnnotationDragBegan: (() -> Void)?
-    var onAnnotationDragEnded: ((PDFAnnotation, PDFPage) -> Void)?
+    var onAnnotationDragEnded: ((PDFAnnotation, PDFPage, Bool) -> Void)?
     var onPageChange: ((PDFPage) -> Void)?
+
+    private weak var selectedAnnotation: PDFAnnotation?
+    private weak var selectedPage: PDFPage?
+    private lazy var selectionOverlay = AnnotationSelectionOverlayView()
+
+    private enum ResizeHandle: CaseIterable {
+        case bottomLeft, bottom, bottomRight, right, topRight, top, topLeft, left
+
+        var movesMinX: Bool { self == .bottomLeft || self == .left || self == .topLeft }
+        var movesMaxX: Bool { self == .bottomRight || self == .right || self == .topRight }
+        var movesMinY: Bool { self == .bottomLeft || self == .bottom || self == .bottomRight }
+        var movesMaxY: Bool { self == .topLeft || self == .top || self == .topRight }
+    }
+
+    private enum DragOperation {
+        case move
+        case resize(ResizeHandle)
+    }
 
     private struct AnnotationDrag {
         let annotation: PDFAnnotation
         let page: PDFPage
         let startPoint: CGPoint
         let startingBounds: CGRect
+        let operation: DragOperation
         var didCheckpoint = false
         var didMove = false
     }
 
     private var annotationDrag: AnnotationDrag?
 
+    func updateSelection(_ annotation: PDFAnnotation?, on page: PDFPage?) {
+        selectedAnnotation = annotation
+        selectedPage = annotation == nil ? nil : page
+        selectionOverlay.canvas = self
+        selectionOverlay.autoresizingMask = [.width, .height]
+        if selectionOverlay.superview == nil {
+            addSubview(selectionOverlay, positioned: .above, relativeTo: nil)
+        }
+        selectionOverlay.frame = bounds
+        addSubview(selectionOverlay, positioned: .above, relativeTo: nil)
+        selectionOverlay.needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        if selectionOverlay.superview != nil {
+            selectionOverlay.frame = bounds
+        }
+    }
+
+    fileprivate func drawSelectionOverlay(in overlay: NSView) {
+        guard let viewRect = selectionRectInView else { return }
+        let rect = overlay.convert(viewRect, from: self).insetBy(dx: -1, dy: -1)
+        NSColor.systemBlue.withAlphaComponent(0.12).setFill()
+        NSBezierPath(rect: rect).fill()
+        NSColor.systemBlue.withAlphaComponent(0.92).setStroke()
+        let outline = NSBezierPath(rect: rect)
+        outline.lineWidth = 1.25
+        outline.stroke()
+
+        for handle in ResizeHandle.allCases {
+            let viewHandleRect = handleRect(for: handle, in: viewRect)
+            let handleRect = overlay.convert(viewHandleRect, from: self)
+            NSColor.white.withAlphaComponent(0.96).setFill()
+            NSBezierPath(roundedRect: handleRect, xRadius: 2, yRadius: 2).fill()
+            NSColor.systemBlue.setStroke()
+            let border = NSBezierPath(roundedRect: handleRect, xRadius: 2, yRadius: 2)
+            border.lineWidth = 1.25
+            border.stroke()
+        }
+    }
+
+    private var selectionRectInView: CGRect? {
+        guard let selectedAnnotation, let selectedPage,
+              selectedAnnotation.page === selectedPage else { return nil }
+        return convert(selectedAnnotation.bounds, from: selectedPage)
+    }
+
+    private func handleRect(for handle: ResizeHandle, in rect: CGRect) -> CGRect {
+        let center: CGPoint
+        switch handle {
+        case .bottomLeft: center = CGPoint(x: rect.minX, y: rect.minY)
+        case .bottom: center = CGPoint(x: rect.midX, y: rect.minY)
+        case .bottomRight: center = CGPoint(x: rect.maxX, y: rect.minY)
+        case .right: center = CGPoint(x: rect.maxX, y: rect.midY)
+        case .topRight: center = CGPoint(x: rect.maxX, y: rect.maxY)
+        case .top: center = CGPoint(x: rect.midX, y: rect.maxY)
+        case .topLeft: center = CGPoint(x: rect.minX, y: rect.maxY)
+        case .left: center = CGPoint(x: rect.minX, y: rect.midY)
+        }
+        return CGRect(x: center.x - 5, y: center.y - 5, width: 10, height: 10)
+    }
+
+    private func resizeHandle(at viewPoint: CGPoint) -> ResizeHandle? {
+        guard let rect = selectionRectInView else { return nil }
+        return ResizeHandle.allCases.first {
+            handleRect(for: $0, in: rect).insetBy(dx: -3, dy: -3).contains(viewPoint)
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         // NSView.hitTest receives a point in the superview's coordinate space;
         // PDFView's page lookup expects its own view coordinates.
         let viewPoint = superview.map { convert(point, from: $0) } ?? point
-        if annotationHit(at: viewPoint) != nil {
+        if resizeHandle(at: viewPoint) != nil || annotationHit(at: viewPoint) != nil {
             // PDFKit's page subviews otherwise receive these events first, which
             // lets FreeText's inline editor take over before we can start a drag.
             return self
@@ -1019,15 +1117,49 @@ final class InteractivePDFView: PDFView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        if let annotation = selectedAnnotation, let page = selectedPage,
+           let handle = resizeHandle(at: point) {
+            onAnnotationClick?(annotation, page)
+            annotationDrag = AnnotationDrag(
+                annotation: annotation,
+                page: page,
+                startPoint: convert(point, to: page),
+                startingBounds: annotation.bounds,
+                operation: .resize(handle)
+            )
+            return
+        }
         if let (page, annotation, pagePoint) = annotationHit(at: point) {
             onAnnotationClick?(annotation, page)
             onPageChange?(page)
-            annotationDrag = AnnotationDrag(annotation: annotation, page: page, startPoint: pagePoint, startingBounds: annotation.bounds)
+            selectedAnnotation = annotation
+            selectedPage = page
+            selectionOverlay.needsDisplay = true
+            if event.clickCount >= 2, annotation.type == PDFAnnotationSubtype.freeText.rawValue {
+                onAnnotationDoubleClick?(annotation, page)
+                annotationDrag = nil
+                return
+            }
+            annotationDrag = AnnotationDrag(
+                annotation: annotation,
+                page: page,
+                startPoint: pagePoint,
+                startingBounds: annotation.bounds,
+                operation: .move
+            )
             return
         } else if let page = page(for: point, nearest: false) {
             onAnnotationClick?(nil, page)
             onPageChange?(page)
-        } else { onAnnotationClick?(nil, nil) }
+            selectedAnnotation = nil
+            selectedPage = nil
+            selectionOverlay.needsDisplay = true
+        } else {
+            onAnnotationClick?(nil, nil)
+            selectedAnnotation = nil
+            selectedPage = nil
+            selectionOverlay.needsDisplay = true
+        }
         annotationDrag = nil
         super.mouseDown(with: event)
     }
@@ -1055,10 +1187,22 @@ final class InteractivePDFView: PDFView {
             onAnnotationDragBegan?()
             drag.didCheckpoint = true
         }
-        drag.annotation.bounds = drag.startingBounds.offsetBy(dx: dx, dy: dy)
+        switch drag.operation {
+        case .move:
+            drag.annotation.bounds = drag.startingBounds.offsetBy(dx: dx, dy: dy)
+        case .resize(let handle):
+            drag.annotation.bounds = resizedBounds(
+                from: drag.startingBounds,
+                by: CGPoint(x: dx, y: dy),
+                with: handle,
+                annotation: drag.annotation,
+                pageBounds: drag.page.bounds(for: .mediaBox)
+            )
+        }
         drag.didMove = true
         annotationDrag = drag
         annotationsChanged(on: drag.page)
+        selectionOverlay.needsDisplay = true
         needsDisplay = true
     }
 
@@ -1066,11 +1210,44 @@ final class InteractivePDFView: PDFView {
         if let drag = annotationDrag {
             annotationDrag = nil
             if drag.didMove {
-                onAnnotationDragEnded?(drag.annotation, drag.page)
+                onAnnotationDragEnded?(drag.annotation, drag.page, isResize(drag.operation))
             }
             return
         }
         super.mouseUp(with: event)
+    }
+
+    private func isResize(_ operation: DragOperation) -> Bool {
+        if case .resize = operation { return true }
+        return false
+    }
+
+    private func resizedBounds(from startingBounds: CGRect, by delta: CGPoint, with handle: ResizeHandle,
+                               annotation: PDFAnnotation, pageBounds: CGRect) -> CGRect {
+        var minX = startingBounds.minX
+        var maxX = startingBounds.maxX
+        var minY = startingBounds.minY
+        var maxY = startingBounds.maxY
+        let fontSize = annotation.font?.pointSize ?? 12
+        let minimumWidth = max(24, fontSize * 2)
+        let minimumHeight = max(20, fontSize * 1.3)
+
+        if handle.movesMinX { minX = max(pageBounds.minX, min(minX + delta.x, maxX - minimumWidth)) }
+        if handle.movesMaxX { maxX = min(pageBounds.maxX, max(maxX + delta.x, minX + minimumWidth)) }
+        if handle.movesMinY { minY = max(pageBounds.minY, min(minY + delta.y, maxY - minimumHeight)) }
+        if handle.movesMaxY { maxY = min(pageBounds.maxY, max(maxY + delta.y, minY + minimumHeight)) }
+
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+}
+
+private final class AnnotationSelectionOverlayView: NSView {
+    weak var canvas: InteractivePDFView?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        canvas?.drawSelectionOverlay(in: self)
     }
 }
 
