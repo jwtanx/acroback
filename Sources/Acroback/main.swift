@@ -80,6 +80,8 @@ final class EditorModel: ObservableObject {
         let description: String
     }
     private var snapshots: [Snapshot] = []
+    private var sourcePDFData: Data?
+    private var hasAppChangesSinceSource = false
     private var annotationBeingEdited: PDFAnnotation?
     private var selectedAnnotationPageIndex: Int?
     private var embeddedTextBeingEdited: String?
@@ -107,6 +109,8 @@ final class EditorModel: ObservableObject {
         }
         document = pdf
         fileURL = url
+        sourcePDFData = try? Data(contentsOf: url)
+        hasAppChangesSinceSource = false
         selectedPage = 0
         snapshots.removeAll()
         history.removeAll()
@@ -135,6 +139,8 @@ final class EditorModel: ObservableObject {
         do {
             try data.write(to: target, options: .atomic)
             fileURL = target
+            sourcePDFData = data
+            hasAppChangesSinceSource = false
             status = "Saved \(target.lastPathComponent)"
         } catch {
             status = "Save failed: \(error.localizedDescription)"
@@ -151,12 +157,15 @@ final class EditorModel: ObservableObject {
         do {
             try data.write(to: url, options: .atomic)
             fileURL = url
+            sourcePDFData = data
+            hasAppChangesSinceSource = false
             status = "Exported \(url.lastPathComponent)"
         } catch { status = "Export failed: \(error.localizedDescription)" }
     }
 
     func checkpoint(_ description: String) {
         guard let data = document?.dataRepresentation() else { return }
+        hasAppChangesSinceSource = true
         snapshots.append(Snapshot(data: data, description: description))
         history.insert(HistoryItem(title: description, time: Date()), at: 0)
         if snapshots.count > 25 { snapshots.removeFirst() }
@@ -170,6 +179,7 @@ final class EditorModel: ObservableObject {
         selectedAnnotationPageIndex = nil
         revision += 1
         if !history.isEmpty { history.removeFirst() }
+        hasAppChangesSinceSource = true
         status = "Restored before: \(last.description)"
     }
 
@@ -263,6 +273,9 @@ final class EditorModel: ObservableObject {
         annotation.font = font
         annotation.fontColor = NSColor(textColor)
         annotation.color = .clear
+        // Keep PDFKit from opening its inline FreeText editor over the canvas.
+        // Acroback edits text through the Edit Text sheet and handles movement itself.
+        annotation.isReadOnly = true
         let border = PDFBorder()
         border.lineWidth = 0
         annotation.border = border
@@ -338,6 +351,7 @@ final class EditorModel: ObservableObject {
         updated.font = font
         updated.fontColor = NSColor(textColor)
         updated.color = .clear
+        updated.isReadOnly = true
         let border = PDFBorder()
         border.lineWidth = 0
         updated.border = border
@@ -362,7 +376,9 @@ final class EditorModel: ObservableObject {
         }
         guard let document,
               let pageIndex = embeddedTextPageIndex,
-              let inputData = document.dataRepresentation() else {
+              let inputData = hasAppChangesSinceSource
+                ? document.dataRepresentation()
+                : (sourcePDFData ?? document.dataRepresentation()) else {
             status = "Could not prepare the PDF for editing."
             return false
         }
@@ -413,6 +429,8 @@ final class EditorModel: ObservableObject {
 
         checkpoint("Edited embedded PDF text")
         self.document = editedDocument
+        sourcePDFData = outputData
+        hasAppChangesSinceSource = false
         selectedAnnotation = nil
         selectedAnnotationPageIndex = nil
         embeddedTextBeingEdited = nil
@@ -987,22 +1005,40 @@ final class InteractivePDFView: PDFView {
 
     private var annotationDrag: AnnotationDrag?
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // NSView.hitTest receives a point in the superview's coordinate space;
+        // PDFView's page lookup expects its own view coordinates.
+        let viewPoint = superview.map { convert(point, from: $0) } ?? point
+        if annotationHit(at: viewPoint) != nil {
+            // PDFKit's page subviews otherwise receive these events first, which
+            // lets FreeText's inline editor take over before we can start a drag.
+            return self
+        }
+        return super.hitTest(point)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        if let page = page(for: point, nearest: false) {
-            let pagePoint = convert(point, to: page)
-            let annotation = page.annotations.reversed().first {
-                $0.bounds.insetBy(dx: -3, dy: -3).contains(pagePoint)
-            }
+        if let (page, annotation, pagePoint) = annotationHit(at: point) {
             onAnnotationClick?(annotation, page)
             onPageChange?(page)
-            if let annotation {
-                annotationDrag = AnnotationDrag(annotation: annotation, page: page, startPoint: pagePoint, startingBounds: annotation.bounds)
-                return
-            }
+            annotationDrag = AnnotationDrag(annotation: annotation, page: page, startPoint: pagePoint, startingBounds: annotation.bounds)
+            return
+        } else if let page = page(for: point, nearest: false) {
+            onAnnotationClick?(nil, page)
+            onPageChange?(page)
         } else { onAnnotationClick?(nil, nil) }
         annotationDrag = nil
         super.mouseDown(with: event)
+    }
+
+    private func annotationHit(at viewPoint: NSPoint) -> (PDFPage, PDFAnnotation, CGPoint)? {
+        guard let page = page(for: viewPoint, nearest: false) else { return nil }
+        let pagePoint = convert(viewPoint, to: page)
+        guard let annotation = page.annotation(at: pagePoint) ?? page.annotations.reversed().first(where: {
+            $0.bounds.insetBy(dx: -3, dy: -3).contains(pagePoint)
+        }) else { return nil }
+        return (page, annotation, pagePoint)
     }
 
     override func mouseDragged(with event: NSEvent) {
