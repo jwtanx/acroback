@@ -35,4 +35,4 @@ The app and DMG are written to `dist/`. The DMG is ad-hoc signed for local use; 
 
 ## GitHub Release packaging
 
-Publishing a GitHub Release triggers `.github/workflows/release.yml`. The macOS runner builds the app and DMG, then uploads the DMG to that Release. The repository's Actions token needs `contents: write` permission, configured in the workflow.
+Pushing a version tag such as `v0.1.0` triggers `.github/workflows/release.yml`. The macOS runner builds the app and DMG, creates a GitHub Release with generated notes, and attaches the DMG. The workflow requests `contents: write` for this release step.
