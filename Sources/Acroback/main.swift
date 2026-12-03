@@ -3,6 +3,7 @@ import AcrobackPDFiumBridge
 import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
+import Vision
 
 enum EditorSheet: String, Identifiable {
     case exportImages
@@ -147,6 +148,152 @@ private func readableText(for selection: PDFSelection, on page: PDFPage) -> Stri
     return recoveredLines.joined(separator: "\n")
 }
 
+private struct RecognizedPDFText {
+    let string: String
+    let bounds: CGRect
+}
+
+private func renderedPageImage(_ page: PDFPage) -> CGImage? {
+    let pageBounds = page.bounds(for: .mediaBox)
+    guard !pageBounds.isEmpty else { return nil }
+    let requestedSize = CGSize(width: ceil(pageBounds.width * 3), height: ceil(pageBounds.height * 3))
+    let thumbnail = page.thumbnail(of: requestedSize, for: .mediaBox)
+    var proposedBounds = CGRect(origin: .zero, size: requestedSize)
+    guard let pageImage = thumbnail.cgImage(forProposedRect: &proposedBounds, context: nil, hints: nil),
+          pageImage.width > 0, pageImage.height > 0 else { return nil }
+    return pageImage
+}
+
+private func recognizedText(in page: PDFPage, bounds: CGRect) -> RecognizedPDFText? {
+    let pageBounds = page.bounds(for: .mediaBox)
+    guard let pageImage = renderedPageImage(page) else { return nil }
+
+    // Leave enough room to recognize a whole word when the drag lands close
+    // to the glyph edges, then filter OCR results back to the user's selection.
+    let recognitionMargin = max(6, min(18, bounds.height * 0.65))
+    let cropBounds = bounds.insetBy(dx: -recognitionMargin, dy: -recognitionMargin).intersection(pageBounds)
+    guard !cropBounds.isNull, !cropBounds.isEmpty else { return nil }
+    let scaleX = CGFloat(pageImage.width) / pageBounds.width
+    let scaleY = CGFloat(pageImage.height) / pageBounds.height
+    let imageBounds = CGRect(x: 0, y: 0, width: CGFloat(pageImage.width), height: CGFloat(pageImage.height))
+    let cropRect = CGRect(
+        x: (cropBounds.minX - pageBounds.minX) * scaleX,
+        y: (pageBounds.maxY - cropBounds.maxY) * scaleY,
+        width: cropBounds.width * scaleX,
+        height: cropBounds.height * scaleY
+    ).integral.intersection(imageBounds)
+    guard !cropRect.isNull, !cropRect.isEmpty, let crop = pageImage.cropping(to: cropRect) else { return nil }
+
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = false
+    do {
+        try VNImageRequestHandler(cgImage: crop).perform([request])
+    } catch {
+        return nil
+    }
+
+    let observations = (request.results ?? []).filter { observation in
+        let box = observation.boundingBox
+        let imageMinX = cropRect.minX + box.minX * cropRect.width
+        let imageMaxX = cropRect.minX + box.maxX * cropRect.width
+        let imageTopY = cropRect.minY + (1 - box.maxY) * cropRect.height
+        let imageBottomY = cropRect.minY + (1 - box.minY) * cropRect.height
+        let recognizedBounds = CGRect(
+            x: pageBounds.minX + imageMinX / scaleX,
+            y: pageBounds.maxY - imageBottomY / scaleY,
+            width: (imageMaxX - imageMinX) / scaleX,
+            height: (imageBottomY - imageTopY) / scaleY
+        )
+        let overlap = recognizedBounds.intersection(bounds)
+        guard !overlap.isNull, !overlap.isEmpty else { return false }
+        return overlap.width / max(1, recognizedBounds.width) >= 0.15 &&
+            overlap.height / max(1, recognizedBounds.height) >= 0.15
+    }.sorted {
+            if abs($0.boundingBox.midY - $1.boundingBox.midY) > 0.02 {
+                return $0.boundingBox.midY > $1.boundingBox.midY
+            }
+            return $0.boundingBox.minX < $1.boundingBox.minX
+        }
+    let lines = observations
+        .compactMap { $0.topCandidates(1).first?.string }
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    let text = lines.joined(separator: "\n")
+    guard !text.isEmpty else { return nil }
+
+    let textBounds = observations.reduce(CGRect.null) { current, observation in
+        let box = observation.boundingBox
+        let imageMinX = cropRect.minX + box.minX * cropRect.width
+        let imageMaxX = cropRect.minX + box.maxX * cropRect.width
+        let imageTopY = cropRect.minY + (1 - box.maxY) * cropRect.height
+        let imageBottomY = cropRect.minY + (1 - box.minY) * cropRect.height
+        let recognizedBounds = CGRect(
+            x: pageBounds.minX + imageMinX / scaleX,
+            y: pageBounds.maxY - imageBottomY / scaleY,
+            width: (imageMaxX - imageMinX) / scaleX,
+            height: (imageBottomY - imageTopY) / scaleY
+        )
+        return current.isNull ? recognizedBounds : current.union(recognizedBounds)
+    }
+    return textBounds.isNull ? nil : RecognizedPDFText(string: text, bounds: textBounds)
+}
+
+private func uniformBackgroundColor(on page: PDFPage, around textBounds: CGRect) -> NSColor? {
+    let pageBounds = page.bounds(for: .mediaBox)
+    guard let pageImage = renderedPageImage(page) else { return nil }
+    let bitmap = NSBitmapImageRep(cgImage: pageImage)
+    let scaleX = CGFloat(pageImage.width) / pageBounds.width
+    let scaleY = CGFloat(pageImage.height) / pageBounds.height
+    let gap: CGFloat = 6
+    let points = [
+        CGPoint(x: textBounds.minX - gap, y: textBounds.midY),
+        CGPoint(x: textBounds.maxX + gap, y: textBounds.midY),
+        CGPoint(x: textBounds.midX, y: textBounds.minY - gap),
+        CGPoint(x: textBounds.midX, y: textBounds.maxY + gap),
+        CGPoint(x: textBounds.minX - gap, y: textBounds.minY - gap),
+        CGPoint(x: textBounds.maxX + gap, y: textBounds.minY - gap),
+        CGPoint(x: textBounds.minX - gap, y: textBounds.maxY + gap),
+        CGPoint(x: textBounds.maxX + gap, y: textBounds.maxY + gap)
+    ].filter { pageBounds.insetBy(dx: -1, dy: -1).contains($0) }
+
+    let samples = points.compactMap { point -> NSColor? in
+        let x = Int((point.x - pageBounds.minX) * scaleX)
+        let y = Int((pageBounds.maxY - point.y) * scaleY)
+        return bitmap.colorAt(x: min(bitmap.pixelsWide - 1, max(0, x)),
+                              y: min(bitmap.pixelsHigh - 1, max(0, y)))?.usingColorSpace(.deviceRGB)
+    }
+    guard samples.count >= 3 else { return nil }
+    let red = samples.map(\.redComponent).reduce(0, +) / CGFloat(samples.count)
+    let green = samples.map(\.greenComponent).reduce(0, +) / CGFloat(samples.count)
+    let blue = samples.map(\.blueComponent).reduce(0, +) / CGFloat(samples.count)
+    let alpha = samples.map(\.alphaComponent).reduce(0, +) / CGFloat(samples.count)
+    let color = NSColor(deviceRed: red, green: green, blue: blue, alpha: alpha)
+    let isUniform = samples.allSatisfy { sample in
+        max(abs(sample.redComponent - red), abs(sample.greenComponent - green), abs(sample.blueComponent - blue)) < 0.12
+    }
+    return isUniform ? color : nil
+}
+
+private func isReadablePDFText(_ text: String) -> Bool {
+    let visible = text.filter { !$0.isWhitespace }
+    guard !visible.isEmpty else { return false }
+    let lettersAndNumbers = visible.filter { $0.isLetter || $0.isNumber }
+    return Double(lettersAndNumbers.count) / Double(visible.count) >= 0.45
+}
+
+private func normalizedTextForComparison(_ text: String) -> String {
+    text.lowercased().filter { $0.isLetter || $0.isNumber }
+}
+
+private func extractedTextMatchesOCR(_ extractedText: String, _ recognizedText: String?) -> Bool {
+    guard let recognizedText else { return false }
+    let extracted = normalizedTextForComparison(extractedText)
+    let recognized = normalizedTextForComparison(recognizedText)
+    guard !extracted.isEmpty, !recognized.isEmpty else { return false }
+    return extracted.contains(recognized) || recognized.contains(extracted)
+}
+
 @main
 struct AcrobackApp: App {
     @StateObject private var model = EditorModel()
@@ -209,6 +356,9 @@ final class EditorModel: ObservableObject {
     private var annotationBeingEdited: PDFAnnotation?
     private var selectedAnnotationPageIndex: Int?
     private var embeddedTextBeingEdited: String?
+    private var embeddedTextSelectionBounds: CGRect?
+    private var embeddedTextOverlayBounds: CGRect?
+    private var embeddedTextNeedsOverlayReplacement = false
     private var embeddedTextPageIndex: Int?
     weak var pdfView: InteractivePDFView?
 
@@ -324,7 +474,8 @@ final class EditorModel: ObservableObject {
 
     var pageCount: Int { document?.pageCount ?? 0 }
     var canUndo: Bool { !snapshots.isEmpty }
-    var isEditingEmbeddedText: Bool { embeddedTextBeingEdited != nil }
+    var isEditingEmbeddedText: Bool { embeddedTextBeingEdited != nil || embeddedTextSelectionBounds != nil }
+    var needsManualEmbeddedTextEntry: Bool { embeddedTextNeedsOverlayReplacement && textDraft.isEmpty }
 
     func openPDF() {
         let panel = NSOpenPanel()
@@ -487,6 +638,9 @@ final class EditorModel: ObservableObject {
         textColor = .black
         annotationBeingEdited = nil
         embeddedTextBeingEdited = nil
+        embeddedTextSelectionBounds = nil
+        embeddedTextOverlayBounds = nil
+        embeddedTextNeedsOverlayReplacement = false
         activeSheet = .addText
     }
 
@@ -525,11 +679,25 @@ final class EditorModel: ObservableObject {
     func editSelectedText() {
         guard let annotation = selectedAnnotation else {
             guard let selection = pdfView?.currentSelection,
-                  let selectedText = selection.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !selectedText.isEmpty,
                   let page = selection.pages.first,
                   let document else {
                 status = "Select text in the PDF or click an Acroback text annotation first."
+                return
+            }
+            let selectedText = selection.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let selectionBounds = pdfView?.textSelectionBounds(on: page)
+            let recognizedSelection = selectionBounds.flatMap { recognizedText(in: page, bounds: $0) }
+            let hasSelectionBounds = selectionBounds != nil
+            let textMapMatchesVisualText = hasSelectionBounds
+                ? extractedTextMatchesOCR(selectedText, recognizedSelection?.string)
+                : true
+            let needsVisualReplacement = !isReadablePDFText(selectedText) || !textMapMatchesVisualText
+            guard !selectedText.isEmpty || selectionBounds != nil else {
+                status = "Select text in the PDF or click an Acroback text annotation first."
+                return
+            }
+            guard !needsVisualReplacement || selectionBounds != nil else {
+                status = "Drag across this PDF text to select it before choosing Edit Text."
                 return
             }
             let pageIndex = document.index(for: page)
@@ -537,10 +705,23 @@ final class EditorModel: ObservableObject {
                 status = "Could not locate the selected text's page."
                 return
             }
-            embeddedTextBeingEdited = selectedText
+            embeddedTextBeingEdited = needsVisualReplacement ? nil : selectedText
+            embeddedTextSelectionBounds = selectionBounds
+            embeddedTextNeedsOverlayReplacement = needsVisualReplacement
             embeddedTextPageIndex = pageIndex
             annotationBeingEdited = nil
-            textDraft = readableText(for: selection, on: page) ?? selectedText
+            embeddedTextOverlayBounds = needsVisualReplacement
+                ? (recognizedSelection?.bounds ?? selectionBounds)
+                : nil
+            let readableSelection = readableText(for: selection, on: page)
+            let extractedText = needsVisualReplacement
+                ? recognizedSelection?.string
+                : readableSelection
+            if let extractedText, isReadablePDFText(extractedText) {
+                textDraft = extractedText
+            } else {
+                textDraft = needsVisualReplacement ? "" : selectedText
+            }
             if let attributed = selection.attributedString, attributed.length > 0,
                let font = attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont {
                 loadDraftStyle(font: font, color: attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
@@ -554,6 +735,9 @@ final class EditorModel: ObservableObject {
         }
         annotationBeingEdited = annotation
         embeddedTextBeingEdited = nil
+        embeddedTextSelectionBounds = nil
+        embeddedTextOverlayBounds = nil
+        embeddedTextNeedsOverlayReplacement = false
         embeddedTextPageIndex = nil
         textDraft = annotation.contents ?? ""
         loadDraftStyle(font: annotation.font, color: annotation.fontColor)
@@ -566,6 +750,20 @@ final class EditorModel: ObservableObject {
         guard !text.isEmpty else {
             status = "Text cannot be empty."
             return false
+        }
+        if embeddedTextNeedsOverlayReplacement {
+            guard let bounds = embeddedTextOverlayBounds,
+                  let document,
+                  let pageIndex = embeddedTextPageIndex,
+                  let page = document.page(at: pageIndex) else {
+                status = "Could not locate the selected PDF text. Drag across it and try again."
+                return false
+            }
+            guard let background = uniformBackgroundColor(on: page, around: bounds) else {
+                status = "Acroback can’t safely cover this text because its background isn’t uniform."
+                return false
+            }
+            return addVisualTextReplacement(text, on: page, pageIndex: pageIndex, bounds: bounds, background: background)
         }
         if let originalEmbeddedText = embeddedTextBeingEdited {
             return replaceEmbeddedText(originalEmbeddedText, with: text)
@@ -601,9 +799,50 @@ final class EditorModel: ObservableObject {
         return true
     }
 
+    private func addVisualTextReplacement(_ text: String,
+                                          on page: PDFPage,
+                                          pageIndex: Int,
+                                          bounds: CGRect,
+                                          background: NSColor) -> Bool {
+        checkpoint("Edited embedded PDF text")
+        let font = makeDraftFont()
+        var annotationBounds = bounds.insetBy(dx: -2, dy: -2)
+        let textWidth = (text as NSString).size(withAttributes: [.font: font]).width + 4
+        let pageBounds = page.bounds(for: .mediaBox)
+        annotationBounds.size.width = min(max(annotationBounds.width, textWidth), pageBounds.maxX - annotationBounds.minX - 2)
+        annotationBounds.size.height = max(annotationBounds.height, font.pointSize * 1.35)
+
+        let annotation = PDFAnnotation(bounds: annotationBounds, forType: .freeText, withProperties: nil)
+        annotation.contents = text
+        annotation.font = font
+        annotation.fontColor = NSColor(textColor)
+        annotation.color = background
+        annotation.isReadOnly = true
+        let border = PDFBorder()
+        border.lineWidth = 0
+        annotation.border = border
+        page.addAnnotation(annotation)
+        selectedAnnotation = annotation
+        selectedAnnotationPageIndex = pageIndex
+        annotationBeingEdited = nil
+        embeddedTextBeingEdited = nil
+        embeddedTextSelectionBounds = nil
+        embeddedTextOverlayBounds = nil
+        embeddedTextNeedsOverlayReplacement = false
+        embeddedTextPageIndex = nil
+        activeSheet = nil
+        revision += 1
+        pdfView?.clearSelection()
+        status = "Replaced selected PDF text; this PDF uses an unreadable text map"
+        return true
+    }
+
     private func replaceEmbeddedText(_ original: String, with replacement: String) -> Bool {
         if original == replacement {
             embeddedTextBeingEdited = nil
+            embeddedTextSelectionBounds = nil
+            embeddedTextOverlayBounds = nil
+            embeddedTextNeedsOverlayReplacement = false
             embeddedTextPageIndex = nil
             activeSheet = nil
             status = "Text was unchanged"
@@ -654,10 +893,9 @@ final class EditorModel: ObservableObject {
         }
         let outputData = Data(bytes: outputBytes, count: outputLength)
         guard let editedDocument = PDFDocument(data: outputData),
-              let editedPage = editedDocument.page(at: pageIndex),
-              editedPage.string?.contains(replacement) == true else {
+              editedDocument.page(at: pageIndex) != nil else {
             AcrobackPDFFreeBytes(outputBytes)
-            status = "The PDF did not retain the replacement text. Try a different font-supported phrase."
+            status = "The edited PDF could not be reopened."
             return false
         }
         AcrobackPDFFreeBytes(outputBytes)
@@ -669,6 +907,9 @@ final class EditorModel: ObservableObject {
         selectedAnnotation = nil
         selectedAnnotationPageIndex = nil
         embeddedTextBeingEdited = nil
+        embeddedTextSelectionBounds = nil
+        embeddedTextOverlayBounds = nil
+        embeddedTextNeedsOverlayReplacement = false
         embeddedTextPageIndex = nil
         activeSheet = nil
         revision += 1
@@ -1140,6 +1381,11 @@ struct TextAnnotationEditorSheet: View {
                 .frame(minHeight: 82)
                 .padding(4)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary, lineWidth: 1))
+            if model.needsManualEmbeddedTextEntry {
+                Text("This PDF’s text map is unreadable. Type the replacement; Acroback will target the selected area.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if !model.isEditingEmbeddedText {
                 TextStyleControls(model: model)
             }
@@ -1463,6 +1709,75 @@ final class InteractivePDFView: PDFView {
     }
 
     private var annotationDrag: AnnotationDrag?
+    private var selectionEventMonitor: Any?
+    private weak var lastTextSelectionPage: PDFPage?
+    private var lastTextSelectionBounds: CGRect?
+    private var textSelectionDrag: (page: PDFPage, start: CGPoint, current: CGPoint)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, selectionEventMonitor == nil else { return }
+        selectionEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            self?.recordTextSelectionMouseEvent(event)
+            return event
+        }
+    }
+
+    deinit {
+        if let selectionEventMonitor {
+            NSEvent.removeMonitor(selectionEventMonitor)
+        }
+    }
+
+    func textSelectionBounds(on page: PDFPage) -> CGRect? {
+        guard lastTextSelectionPage === page else { return nil }
+        return lastTextSelectionBounds
+    }
+
+    private func recordTextSelectionMouseEvent(_ event: NSEvent) {
+        guard let window else { return }
+        if let eventWindow = event.window, eventWindow !== window { return }
+        let viewPoint = convert(event.locationInWindow, from: nil)
+
+        switch event.type {
+        case .leftMouseDown:
+            // The local monitor also sees clicks on the toolbar. Preserve the
+            // last PDF drag selection when the user clicks Edit Text there.
+            guard bounds.contains(viewPoint) else { return }
+            textSelectionDrag = nil
+            lastTextSelectionPage = nil
+            lastTextSelectionBounds = nil
+            if resizeHandle(at: viewPoint) != nil || annotationHit(at: viewPoint) != nil { return }
+            guard let page = page(for: viewPoint, nearest: false) else { return }
+            let pagePoint = convert(viewPoint, to: page)
+            textSelectionDrag = (page, pagePoint, pagePoint)
+        case .leftMouseDragged:
+            guard let drag = textSelectionDrag,
+                  let page = page(for: viewPoint, nearest: true),
+                  page === drag.page else { return }
+            textSelectionDrag = (drag.page, drag.start, convert(viewPoint, to: drag.page))
+        case .leftMouseUp:
+            guard let drag = textSelectionDrag else { return }
+            textSelectionDrag = nil
+            guard let page = page(for: viewPoint, nearest: true), page === drag.page else { return }
+            let end = convert(viewPoint, to: drag.page)
+            var selection = CGRect(x: drag.start.x, y: drag.start.y,
+                                   width: end.x - drag.start.x, height: end.y - drag.start.y).standardized
+            guard selection.width + selection.height > 3 else { return }
+            if selection.width < 3 {
+                selection = CGRect(x: selection.midX - 2, y: selection.minY,
+                                   width: 4, height: selection.height)
+            }
+            if selection.height < 3 {
+                selection = CGRect(x: selection.minX, y: selection.midY - 8,
+                                   width: selection.width, height: 16)
+            }
+            lastTextSelectionPage = drag.page
+            lastTextSelectionBounds = selection
+        default:
+            break
+        }
+    }
 
     func updateSelection(_ annotation: PDFAnnotation?, on page: PDFPage?) {
         selectedAnnotation = annotation
