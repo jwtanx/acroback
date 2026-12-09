@@ -1,5 +1,6 @@
 import AppKit
 import AcrobackPDFiumBridge
+import AcrobackPDFFeatures
 import AcrobackTextCore
 import PDFKit
 import SwiftUI
@@ -11,6 +12,11 @@ enum EditorSheet: String, Identifiable {
     case addText
     case editText
     case signature
+    case comment
+    case comparison
+    case compression
+    case security
+    case officeConversion
 
     var id: String { rawValue }
 }
@@ -107,6 +113,12 @@ private func renderSignature(_ strokes: [SignatureStroke]) -> CGImage? {
 
 private func isFreeTextAnnotation(_ annotation: PDFAnnotation) -> Bool {
     let subtype = PDFAnnotationSubtype.freeText.rawValue
+    let typeName = subtype.hasPrefix("/") ? String(subtype.dropFirst()) : subtype
+    return annotation.type == typeName
+}
+
+private func isStickyNote(_ annotation: PDFAnnotation) -> Bool {
+    let subtype = PDFAnnotationSubtype.text.rawValue
     let typeName = subtype.hasPrefix("/") ? String(subtype.dropFirst()) : subtype
     return annotation.type == typeName
 }
@@ -362,6 +374,11 @@ final class EditorModel: ObservableObject {
     @Published var textIsBold = false
     @Published var textIsItalic = false
     @Published var textColor = Color.black
+    @Published var commentDraft = ""
+    @Published var comparisonReport: PDFComparisonReport?
+    @Published var officeInputURL: URL?
+    @Published var officeConversionResult: LibreOfficeConversionService.Result?
+    @Published var officeConversionError: String?
     @Published private(set) var savedSignatures: [SavedSignature] = []
 
     let fontFamilies = ["System", "Helvetica Neue", "Avenir Next", "Georgia", "Times New Roman", "Courier New"]
@@ -375,6 +392,7 @@ final class EditorModel: ObservableObject {
     private var sourcePDFData: Data?
     private var hasAppChangesSinceSource = false
     private var annotationBeingEdited: PDFAnnotation?
+    private var commentBeingEdited: PDFAnnotation?
     private var selectedAnnotationPageIndex: Int?
     private var embeddedTextBeingEdited: String?
     private var embeddedTextSelectionBounds: CGRect?
@@ -496,6 +514,7 @@ final class EditorModel: ObservableObject {
     var pageCount: Int { document?.pageCount ?? 0 }
     var canUndo: Bool { !snapshots.isEmpty }
     var isEditingEmbeddedText: Bool { embeddedTextBeingEdited != nil || embeddedTextSelectionBounds != nil }
+    var isEditingComment: Bool { commentBeingEdited != nil }
     var needsManualEmbeddedTextEntry: Bool { embeddedTextNeedsOverlayReplacement && textDraft.isEmpty }
 
     func openPDF() {
@@ -518,6 +537,8 @@ final class EditorModel: ObservableObject {
         embeddedTextNeedsOverlayReplacement = false
         embeddedTextPageIndex = nil
         textDraft = ""
+        commentDraft = ""
+        commentBeingEdited = nil
         activeSheet = nil
         pdfView?.clearSelection()
     }
@@ -724,6 +745,83 @@ final class EditorModel: ObservableObject {
         revision += 1
         activeSheet = nil
         status = "Added text · double-click to edit, drag a handle to resize"
+    }
+
+    func addMarkup(_ kind: PDFCommentMarkupKind) {
+        guard let selection = pdfView?.currentSelection,
+              let text = selection.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            status = "Select PDF text before adding a markup."
+            return
+        }
+        let items = PDFCommentMarkupService.makeMarkups(for: selection, kind: kind)
+        guard !items.isEmpty else {
+            status = "Could not place a markup over the selected text."
+            return
+        }
+        checkpoint("Added \(kind.title.lowercased()) markup")
+        for item in items { item.page.addAnnotation(item.annotation) }
+        if let last = items.last, let pageIndex = document?.index(for: last.page), pageIndex != NSNotFound {
+            selectedAnnotation = last.annotation
+            selectedAnnotationPageIndex = pageIndex
+        }
+        revision += 1
+        pdfView?.needsDisplay = true
+        status = "Added \(kind.title.lowercased()) to \(items.count) selected text line(s)"
+    }
+
+    func addComment() {
+        guard document?.page(at: selectedPage) != nil else { return }
+        commentDraft = ""
+        commentBeingEdited = nil
+        activeSheet = .comment
+    }
+
+    func editSelectedComment() {
+        guard let annotation = selectedAnnotation, isStickyNote(annotation) else { return }
+        commentBeingEdited = annotation
+        commentDraft = annotation.contents ?? ""
+        activeSheet = .comment
+    }
+
+    func saveComment() {
+        let contents = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !contents.isEmpty else {
+            status = "A comment cannot be empty."
+            return
+        }
+        if let annotation = commentBeingEdited {
+            guard annotation.page != nil else {
+                status = "The selected comment is no longer on this page."
+                return
+            }
+            checkpoint("Edited comment")
+            annotation.contents = contents
+            selectedAnnotation = annotation
+            commentBeingEdited = nil
+            activeSheet = nil
+            revision += 1
+            status = "Updated comment"
+            return
+        }
+        guard let page = document?.page(at: selectedPage) else { return }
+        let pageBounds = page.bounds(for: .cropBox)
+        guard let annotation = PDFCommentMarkupService.makeStickyNote(
+            contents: contents,
+            on: page,
+            at: CGPoint(x: pageBounds.midX, y: pageBounds.midY)
+        ) else {
+            status = "Could not place the comment on this page."
+            return
+        }
+        checkpoint("Added comment")
+        page.addAnnotation(annotation)
+        selectedAnnotation = annotation
+        selectedAnnotationPageIndex = selectedPage
+        commentBeingEdited = nil
+        activeSheet = nil
+        revision += 1
+        status = "Added comment · double-click to edit"
     }
 
     func editSelectedText() {
@@ -1121,6 +1219,240 @@ final class EditorModel: ObservableObject {
             status = "Exported \(indices.count) page image(s) to \(folder.lastPathComponent)"
         } catch { status = "Image export failed: \(error.localizedDescription)" }
     }
+
+    func exportSearchablePDF() {
+        guard let document, let data = document.dataRepresentation() else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + " searchable.pdf"
+        guard panel.runModal() == .OK, let outputURL = panel.url else { return }
+        if fileURL?.standardizedFileURL == outputURL.standardizedFileURL {
+            status = "Save the searchable copy to a different file so the source remains intact."
+            return
+        }
+        status = "Creating searchable PDF…"
+        Task {
+            do {
+                try await AcrobackOCR.writeSearchableCopy(data: data, to: outputURL, protectingSourceAt: fileURL)
+                status = "Created searchable copy · \(outputURL.lastPathComponent)"
+            } catch {
+                status = "OCR failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func exportOCRText() {
+        guard let document, let data = document.dataRepresentation() else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + " OCR.txt"
+        guard panel.runModal() == .OK, let outputURL = panel.url else { return }
+        status = "Recognizing text on every page…"
+        Task {
+            do {
+                let text = try await AcrobackOCR.extractText(from: data)
+                try Data(text.utf8).write(to: outputURL, options: .atomic)
+                status = "Saved OCR text · \(outputURL.lastPathComponent)"
+            } catch {
+                status = "OCR text export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func compareWithAnotherPDF() {
+        guard let document else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Compare"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let revised = PDFDocument(url: url) else {
+            status = "Could not open the comparison PDF."
+            return
+        }
+        comparisonReport = PDFComparisonService.compare(original: document, revised: revised)
+        activeSheet = .comparison
+        let report = comparisonReport!
+        status = report.hasChanges
+            ? "Comparison found \(report.changedPages.count) changed, \(report.addedPages.count) added, and \(report.removedPages.count) removed page(s)"
+            : "No text differences found"
+    }
+
+    func presentCompression() {
+        guard document != nil else { return }
+        activeSheet = .compression
+    }
+
+    func compressCurrentPDF(mode: AcrobackPDFConversion.CompressionMode) {
+        guard let document, let input = document.dataRepresentation() else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + " compressed.pdf"
+        guard panel.runModal() == .OK, let outputURL = panel.url else { return }
+        if fileURL?.standardizedFileURL == outputURL.standardizedFileURL {
+            status = "Save the compressed copy to a different file so the source remains intact."
+            return
+        }
+        do {
+            let result = try AcrobackPDFConversion.compressPDF(input, mode: mode)
+            try result.data.write(to: outputURL, options: .atomic)
+            let amount = abs(result.bytesSaved)
+            let unit = ByteCountFormatter.string(fromByteCount: Int64(amount), countStyle: .file)
+            if result.bytesSaved >= 0 {
+                status = "Compressed by \(unit) · \(outputURL.lastPathComponent)"
+            } else {
+                status = "Output is \(unit) larger · \(outputURL.lastPathComponent)"
+            }
+        } catch {
+            status = "Compression failed: \(error.localizedDescription)"
+        }
+    }
+
+    func protectCurrentPDF(userPassword: String, ownerPassword: String) {
+        guard let document else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + " protected.pdf"
+        guard panel.runModal() == .OK, let outputURL = panel.url else { return }
+        if fileURL?.standardizedFileURL == outputURL.standardizedFileURL {
+            status = "Save the protected copy to a different file so the source remains intact."
+            return
+        }
+        do {
+            try PDFSecurityService.writePasswordProtectedCopy(
+                of: document,
+                to: outputURL,
+                userPassword: userPassword,
+                ownerPassword: ownerPassword
+            )
+            status = "Protected copy saved · \(outputURL.lastPathComponent)"
+        } catch {
+            status = "Could not protect PDF: \(error.localizedDescription)"
+        }
+    }
+
+    func clearDocumentMetadata() {
+        guard let document else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + " metadata cleared.pdf"
+        guard panel.runModal() == .OK, let outputURL = panel.url else { return }
+        if fileURL?.standardizedFileURL == outputURL.standardizedFileURL {
+            status = "Save the metadata-cleared copy to a different file so the source remains intact."
+            return
+        }
+        do {
+            try PDFSecurityService.writeMetadataClearedCopy(of: document, to: outputURL)
+            status = "Cleared standard document metadata · \(outputURL.lastPathComponent)"
+        } catch {
+            status = "Could not clear metadata: \(error.localizedDescription)"
+        }
+    }
+
+    func exportPDFAsText() {
+        guard let document, let data = document.dataRepresentation() else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + ".txt"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try Data(AcrobackPDFConversion.extractText(fromPDF: data).utf8).write(to: url, options: .atomic)
+            status = "Exported PDF text · \(url.lastPathComponent)"
+        } catch { status = "Text export failed: \(error.localizedDescription)" }
+    }
+
+    func exportPDFAsRTF() {
+        guard let document, let data = document.dataRepresentation() else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.rtf]
+        panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + ".rtf"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try AcrobackPDFConversion.pdfToRTF(data).write(to: url, options: .atomic)
+            status = "Exported PDF text to RTF · \(url.lastPathComponent)"
+        } catch { status = "RTF export failed: \(error.localizedDescription)" }
+    }
+
+    func convertImagesToPDF() {
+        let openPanel = NSOpenPanel()
+        openPanel.allowedContentTypes = [.image]
+        openPanel.allowsMultipleSelection = true
+        openPanel.prompt = "Convert to PDF"
+        guard openPanel.runModal() == .OK, !openPanel.urls.isEmpty else { return }
+        let savePanel = NSSavePanel()
+        savePanel.allowedContentTypes = [.pdf]
+        savePanel.nameFieldStringValue = "Images.pdf"
+        guard savePanel.runModal() == .OK, let outputURL = savePanel.url else { return }
+        do {
+            let imageData = try openPanel.urls.map { try Data(contentsOf: $0) }
+            try AcrobackPDFConversion.imagesToPDF(imageData).write(to: outputURL, options: .atomic)
+            status = "Converted \(imageData.count) image(s) to PDF · \(outputURL.lastPathComponent)"
+        } catch { status = "Image conversion failed: \(error.localizedDescription)" }
+    }
+
+    func convertTextOrRTFToPDF() {
+        let openPanel = NSOpenPanel()
+        openPanel.allowedContentTypes = [.plainText, .rtf]
+        openPanel.allowsMultipleSelection = false
+        openPanel.prompt = "Convert to PDF"
+        guard openPanel.runModal() == .OK, let inputURL = openPanel.url else { return }
+        let savePanel = NSSavePanel()
+        savePanel.allowedContentTypes = [.pdf]
+        savePanel.nameFieldStringValue = inputURL.deletingPathExtension().lastPathComponent + ".pdf"
+        guard savePanel.runModal() == .OK, let outputURL = savePanel.url else { return }
+        do {
+            let input = try Data(contentsOf: inputURL)
+            let output: Data
+            if inputURL.pathExtension.lowercased() == "rtf" {
+                output = try AcrobackPDFConversion.rtfToPDF(input)
+            } else {
+                output = try AcrobackPDFConversion.plainTextToPDF(String(decoding: input, as: UTF8.self))
+            }
+            try output.write(to: outputURL, options: .atomic)
+            status = "Converted to PDF · \(outputURL.lastPathComponent)"
+        } catch { status = "Document conversion failed: \(error.localizedDescription)" }
+    }
+
+    func presentOfficeConversion() {
+        let panel = NSOpenPanel()
+        let extensions = ["pdf", "docx", "doc", "odt", "xlsx", "xls", "ods", "pptx", "ppt", "odp"]
+        panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose Source"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        officeInputURL = url
+        officeConversionResult = nil
+        officeConversionError = nil
+        activeSheet = .officeConversion
+    }
+
+    func runOfficeConversion(to format: LibreOfficeConversionService.OutputFormat) {
+        guard let inputURL = officeInputURL else { return }
+        let outputURL: URL
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: format.rawValue) ?? .data]
+        panel.nameFieldStringValue = inputURL.deletingPathExtension().lastPathComponent + "." + format.rawValue
+        guard panel.runModal() == .OK, let selectedURL = panel.url else { return }
+        outputURL = selectedURL
+        if inputURL.standardizedFileURL == outputURL.standardizedFileURL {
+            status = "Save the converted copy to a different file so the source remains intact."
+            return
+        }
+        status = "Converting with LibreOffice…"
+        Task {
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try LibreOfficeConversionService.convert(inputURL: inputURL, to: format, outputURL: outputURL)
+                }.value
+                status = "Converted · \(result.outputURL.lastPathComponent) · \(ByteCountFormatter.string(fromByteCount: Int64(result.outputByteCount), countStyle: .file))"
+                officeConversionResult = result
+                officeConversionError = nil
+            } catch {
+                officeConversionError = error.localizedDescription
+                status = "Office conversion failed: \(error.localizedDescription)"
+            }
+        }
+    }
 }
 
 struct ExportImagesSheet: View {
@@ -1438,6 +1770,241 @@ private struct SignatureInk: View {
     }
 }
 
+struct CommentSheet: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(model.isEditingComment ? "Edit Comment" : "Add Comment").font(.title3.bold())
+            Text("Comments are saved as standard PDF sticky notes and can be opened in other PDF readers.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $model.commentDraft)
+                .font(.body)
+                .frame(minHeight: 110)
+                .padding(4)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary, lineWidth: 1))
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    model.activeSheet = nil
+                    dismiss()
+                }
+                Button(model.isEditingComment ? "Save Comment" : "Add Comment") {
+                    model.saveComment()
+                    if model.activeSheet == nil { dismiss() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(model.commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 480, height: 290)
+    }
+}
+
+struct PDFComparisonSheet: View {
+    let report: PDFComparisonReport?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("PDF Comparison").font(.title3.bold())
+            Text("This report compares selectable page text. It does not detect visual changes to images, layout, or annotation appearance.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let report {
+                Text("\(report.changedPages.count) changed · \(report.addedPages.count) added · \(report.removedPages.count) removed")
+                    .font(.headline)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(report.pageDifferences) { difference in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(pageDifferenceTitle(difference))
+                                    .font(.subheadline.bold())
+                                if !difference.textDifference.removedWords.isEmpty {
+                                    Text("− " + difference.textDifference.removedWords.joined(separator: " "))
+                                        .foregroundStyle(.red)
+                                }
+                                if !difference.textDifference.addedWords.isEmpty {
+                                    Text("+ " + difference.textDifference.addedWords.joined(separator: " "))
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(9)
+                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        if !report.hasChanges {
+                            Text("No text differences found.").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 520, height: 500)
+    }
+
+    private func pageDifferenceTitle(_ difference: PDFPageDifference) -> String {
+        switch difference.kind {
+        case .unchanged: "Page \(difference.originalPageNumber ?? 0) — unchanged"
+        case .changed: "Page \(difference.originalPageNumber ?? 0) → Page \(difference.revisedPageNumber ?? 0) — changed"
+        case .added: "Page \(difference.revisedPageNumber ?? 0) — added"
+        case .removed: "Page \(difference.originalPageNumber ?? 0) — removed"
+        }
+    }
+}
+
+private enum CompressionPreset: String, CaseIterable, Identifiable {
+    case preserveStructure = "Optimize images"
+    case rasterize = "Rasterize all pages"
+
+    var id: Self { self }
+}
+
+struct PDFCompressionSheet: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var preset: CompressionPreset = .preserveStructure
+    @State private var dpi = 150.0
+    @State private var quality = 0.75
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Compress PDF").font(.title3.bold())
+            Picker("Method", selection: $preset) {
+                ForEach(CompressionPreset.allCases) { option in Text(option.rawValue).tag(option) }
+            }
+            .pickerStyle(.segmented)
+            if preset == .preserveStructure {
+                Text("PDFKit re-encodes and downsamples embedded images. Text, links, forms, and comments stay selectable. Image quality may decrease.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text("This method turns each page into a JPEG image. Text, forms, links, and comments will no longer be separately selectable or interactive.")
+                    .font(.callout).foregroundStyle(.orange)
+                HStack {
+                    Text("Resolution")
+                    Slider(value: $dpi, in: 72...300, step: 12)
+                    Text("\(Int(dpi)) DPI").monospacedDigit().frame(width: 62, alignment: .trailing)
+                }
+                HStack {
+                    Text("JPEG quality")
+                    Slider(value: $quality, in: 0.35...0.95, step: 0.05)
+                    Text("\(Int(quality * 100))%").monospacedDigit().frame(width: 62, alignment: .trailing)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save Compressed Copy…") {
+                    let mode: AcrobackPDFConversion.CompressionMode = preset == .preserveStructure
+                        ? .pdfKitImageOptimization
+                        : .rasterized(dpi: dpi, jpegQuality: quality)
+                    model.compressCurrentPDF(mode: mode)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 520, height: preset == .preserveStructure ? 270 : 360)
+    }
+}
+
+struct PDFSecuritySheet: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var userPassword = ""
+    @State private var ownerPassword = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Password Protect PDF").font(.title3.bold())
+            Text("Create a separate encrypted copy. The user password opens it; the owner password controls changes to security settings.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            SecureField("Password to open the PDF", text: $userPassword)
+                .textFieldStyle(.roundedBorder)
+            SecureField("Owner password", text: $ownerPassword)
+                .textFieldStyle(.roundedBorder)
+            Text("Use two different passwords and store them safely. Acroback does not retain either password.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save Protected Copy…") {
+                    model.protectCurrentPDF(userPassword: userPassword, ownerPassword: ownerPassword)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(userPassword.isEmpty || ownerPassword.isEmpty || userPassword == ownerPassword)
+            }
+        }
+        .padding(24)
+        .frame(width: 500, height: 300)
+    }
+}
+
+struct OfficeConversionSheet: View {
+    @ObservedObject var model: EditorModel
+    @Environment(\.dismiss) private var dismiss
+
+    private var inputIsPDF: Bool { model.officeInputURL?.pathExtension.lowercased() == "pdf" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Office Conversion").font(.title3.bold())
+            if let result = model.officeConversionResult {
+                Label("Converted \(result.outputURL.lastPathComponent)", systemImage: "checkmark.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.green)
+                Text("\(ByteCountFormatter.string(fromByteCount: Int64(result.outputByteCount), countStyle: .file)) saved")
+                    .font(.callout).foregroundStyle(.secondary)
+                Text("Conversion notes").font(.subheadline.bold())
+                ForEach(Array(result.notes.enumerated()), id: \.offset) { _, note in
+                    Text("• \(note)").font(.callout).foregroundStyle(.secondary)
+                }
+                HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+            } else {
+                Text(model.officeInputURL?.lastPathComponent ?? "No source selected")
+                    .font(.callout.bold())
+                    .lineLimit(1)
+                Text("This feature requires LibreOffice installed on this Mac. Office-to-PDF layout can shift when fonts or Office-specific features differ.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if inputIsPDF {
+                    Button("Convert to Word (.docx)") { model.runOfficeConversion(to: .docx) }
+                    Button("Convert to Excel (.xlsx)") { model.runOfficeConversion(to: .xlsx) }
+                    Button("Convert to PowerPoint (.pptx)") { model.runOfficeConversion(to: .pptx) }
+                    Text("Word layout may need repair. Excel places extracted page text in one row per page. PowerPoint uses full-page images, which are not editable.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button("Convert Office document to PDF") { model.runOfficeConversion(to: .pdf) }
+                    Text("Supported inputs: Word, Excel, and PowerPoint files, including their OpenDocument formats.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let error = model.officeConversionError {
+                    Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack { Spacer(); Button("Cancel") { dismiss() } }
+            }
+        }
+        .padding(24)
+        .frame(width: 500, height: model.officeConversionResult == nil ? 420 : 300)
+    }
+}
+
 struct TextAnnotationEditorSheet: View {
     @ObservedObject var model: EditorModel
     @Environment(\.dismiss) private var dismiss
@@ -1596,6 +2163,16 @@ struct ContentView: View {
                 TextAnnotationEditorSheet(model: model)
             case .signature:
                 SignatureSheet(model: model)
+            case .comment:
+                CommentSheet(model: model)
+            case .comparison:
+                PDFComparisonSheet(report: model.comparisonReport)
+            case .compression:
+                PDFCompressionSheet(model: model)
+            case .security:
+                PDFSecuritySheet(model: model)
+            case .officeConversion:
+                OfficeConversionSheet(model: model)
             }
         }
     }
@@ -1615,6 +2192,56 @@ struct ContentView: View {
             tool("Add Image", icon: "photo.badge.plus", action: model.addImage, disabled: model.document == nil)
             tool("Sign", icon: "signature", action: model.presentSignatureSheet, disabled: model.document == nil)
             tool("Edit Text", icon: "pencil", action: model.editSelectedText, disabled: model.document == nil)
+            Menu {
+                Button("Highlight Selection") { model.addMarkup(.highlight) }
+                Button("Underline Selection") { model.addMarkup(.underline) }
+                Button("Strikethrough Selection") { model.addMarkup(.strikethrough) }
+                Divider()
+                Button("Add Comment…", action: model.addComment)
+                if let annotation = model.selectedAnnotation, isStickyNote(annotation) {
+                    Button("Edit Selected Comment…", action: model.editSelectedComment)
+                }
+            } label: {
+                Label("Comments", systemImage: "text.bubble")
+            }
+            .menuStyle(.borderlessButton)
+            .controlSize(.small)
+            .disabled(model.document == nil)
+            Menu {
+                Section("OCR") {
+                    Button("Create Searchable PDF…", action: model.exportSearchablePDF)
+                        .disabled(model.document == nil)
+                    Button("Extract OCR Text…", action: model.exportOCRText)
+                        .disabled(model.document == nil)
+                }
+                Section("Convert") {
+                    Button("Export PDF as Text…", action: model.exportPDFAsText)
+                        .disabled(model.document == nil)
+                    Button("Export PDF as RTF…", action: model.exportPDFAsRTF)
+                        .disabled(model.document == nil)
+                    Button("Convert Images to PDF…", action: model.convertImagesToPDF)
+                    Button("Convert Text or RTF to PDF…", action: model.convertTextOrRTFToPDF)
+                    Button("Convert Office or PDF…", action: model.presentOfficeConversion)
+                    Button("Export Pages as Images…", action: model.presentImageExport)
+                        .disabled(model.document == nil)
+                }
+                Section("Compare and Compress") {
+                    Button("Compare with Another PDF…", action: model.compareWithAnotherPDF)
+                        .disabled(model.document == nil)
+                    Button("Compress PDF…", action: model.presentCompression)
+                        .disabled(model.document == nil)
+                }
+                Section("Security") {
+                    Button("Password Protect PDF…") { model.activeSheet = .security }
+                        .disabled(model.document == nil)
+                    Button("Remove Document Metadata…", action: model.clearDocumentMetadata)
+                        .disabled(model.document == nil)
+                }
+            } label: {
+                Label("Tools", systemImage: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .controlSize(.small)
             Spacer(minLength: 0)
             tool("Undo", icon: "arrow.uturn.backward", action: model.undo, disabled: !model.canUndo)
         }
@@ -1723,7 +2350,11 @@ struct PDFCanvas: NSViewRepresentable {
         view.onAnnotationClick = { [weak model] annotation, page in model?.selectAnnotation(annotation, on: page) }
         view.onAnnotationDoubleClick = { [weak model] annotation, page in
             model?.selectAnnotation(annotation, on: page)
-            model?.editSelectedText()
+            if isStickyNote(annotation) {
+                model?.editSelectedComment()
+            } else {
+                model?.editSelectedText()
+            }
         }
         view.onAnnotationDragBegan = { [weak model] in model?.annotationDragBegan() }
         view.onAnnotationDragEnded = { [weak model] annotation, page, resized in
