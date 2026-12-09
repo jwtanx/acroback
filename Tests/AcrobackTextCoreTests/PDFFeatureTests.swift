@@ -172,6 +172,85 @@ struct PDFFeatureTests {
         #expect(!FileManager.default.fileExists(atPath: output.path))
     }
 
+    @Test func redactionBurnsPixelsAndSanitizationDropsSourceObjects() throws {
+        let fixture = try #require(PDFDocument(data: makeRedactionFixturePDF(text: "UNIQUE-REDACTION-TOKEN")))
+        fixture.documentAttributes = [
+            AnyHashable(PDFDocumentAttribute.titleAttribute): "Sensitive title",
+            AnyHashable(PDFDocumentAttribute.authorAttribute): "Sensitive author"
+        ]
+        let page = try #require(fixture.page(at: 0))
+        let note = PDFAnnotation(bounds: CGRect(x: 400, y: 700, width: 20, height: 20), forType: .text, withProperties: nil)
+        note.contents = "Sensitive comment"
+        page.addAnnotation(note)
+        let sourceData = try #require(fixture.dataRepresentation())
+
+        let redactedData = try PDFRedactionService.makeSanitizedCopy(
+            from: sourceData,
+            redactions: [
+                PDFRedactionRegion(pageIndex: 0, bounds: CGRect(x: 95, y: 595, width: 110, height: 60)),
+                PDFRedactionRegion(pageIndex: 0, bounds: CGRect(x: 95, y: 395, width: 300, height: 42))
+            ],
+            dpi: 150
+        )
+        let redacted = try #require(PDFDocument(data: redactedData))
+        let redactedPage = try #require(redacted.page(at: 0))
+        #expect(redacted.pageCount == 1)
+        #expect((redacted.string ?? "").isEmpty)
+        #expect(redactedPage.annotations.isEmpty)
+        #expect(redacted.documentAttributes?[AnyHashable(PDFDocumentAttribute.titleAttribute)] == nil)
+        #expect(redacted.documentAttributes?[AnyHashable(PDFDocumentAttribute.authorAttribute)] == nil)
+        #expect(redactedData.range(of: Data("UNIQUE-REDACTION-TOKEN".utf8)) == nil)
+
+        let sourceImageData = try #require(AcrobackPDFConversion.pagesAsImages(
+            fromPDF: sourceData, format: .png, options: .init(dpi: 72)
+        ).first)
+        let redactedImageData = try #require(AcrobackPDFConversion.pagesAsImages(
+            fromPDF: redactedData, format: .png, options: .init(dpi: 72)
+        ).first)
+        let sourceImage = try #require(CGImageSourceCreateWithData(sourceImageData as CFData, nil))
+        let redactedImage = try #require(CGImageSourceCreateWithData(redactedImageData as CFData, nil))
+        let sourceBitmap = NSBitmapImageRep(cgImage: try #require(CGImageSourceCreateImageAtIndex(sourceImage, 0, nil)))
+        let redactedBitmap = NSBitmapImageRep(cgImage: try #require(CGImageSourceCreateImageAtIndex(redactedImage, 0, nil)))
+        let candidateY = [625, sourceBitmap.pixelsHigh - 625]
+        let sourceRedPixel = try #require(candidateY.first { y in
+            guard let color = sourceBitmap.colorAt(x: 150, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+            return color.redComponent > 0.8 && color.greenComponent < 0.25 && color.blueComponent < 0.25
+        })
+        let coveredPixel = try #require(redactedBitmap.colorAt(x: 150, y: sourceRedPixel)?.usingColorSpace(.deviceRGB))
+        #expect(coveredPixel.redComponent < 0.08)
+        #expect(coveredPixel.greenComponent < 0.08)
+        #expect(coveredPixel.blueComponent < 0.08)
+    }
+
+    @Test func standardPDFTextAndCheckboxWidgetsRoundTrip() throws {
+        let document = try #require(PDFDocument(data: makeTextPDF(["PDF forms"])))
+        let page = try #require(document.page(at: 0))
+        let textField = PDFFormService.addTextField(
+            named: "customer_name",
+            bounds: CGRect(x: 72, y: 650, width: 220, height: 28),
+            to: page
+        )
+        textField.widgetStringValue = "Ada Lovelace"
+        let checkbox = PDFFormService.addCheckBox(
+            named: "approved",
+            bounds: CGRect(x: 72, y: 600, width: 22, height: 22),
+            to: page
+        )
+        checkbox.buttonWidgetState = PDFWidgetCellState(rawValue: 1)!
+
+        let saved = try #require(document.dataRepresentation())
+        let reopened = try #require(PDFDocument(data: saved))
+        let fields = PDFFormService.fields(in: reopened)
+        #expect(fields.count == 2)
+        let reopenedText = try #require(fields.first { $0.name == "customer_name" }?.annotation)
+        let reopenedCheckbox = try #require(fields.first { $0.name == "approved" }?.annotation)
+        #expect(reopenedText.widgetFieldType == .text)
+        #expect(reopenedText.widgetStringValue == "Ada Lovelace")
+        #expect(reopenedCheckbox.widgetFieldType == .button)
+        #expect(reopenedCheckbox.widgetControlType == .checkBoxControl)
+        #expect(reopenedCheckbox.buttonWidgetState.rawValue == 1)
+    }
+
     @Test func officeFormatsConvertToAndFromPDFWhenLibreOfficeIsInstalled() throws {
         guard let executable = try? LibreOfficeConversionService.discoverExecutable() else {
             return
@@ -270,6 +349,26 @@ struct PDFFeatureTests {
             CTLineDraw(line, context)
             context.endPDFPage()
         }
+        context.closePDF()
+        return output as Data
+    }
+
+    private func makeRedactionFixturePDF(text: String) -> Data {
+        let output = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let context = CGContext(consumer: CGDataConsumer(data: output)!, mediaBox: &mediaBox, nil)!
+        context.beginPDFPage(nil)
+        context.setFillColor(NSColor.white.cgColor)
+        context.fill(mediaBox)
+        context.setFillColor(NSColor.red.cgColor)
+        context.fill(CGRect(x: 100, y: 600, width: 100, height: 50))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 22, nil)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font
+        ]))
+        context.textPosition = CGPoint(x: 100, y: 400)
+        CTLineDraw(line, context)
+        context.endPDFPage()
         context.closePDF()
         return output as Data
     }

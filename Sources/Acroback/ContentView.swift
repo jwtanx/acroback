@@ -50,6 +50,12 @@ struct ContentView: View {
                 PDFSecuritySheet(model: model)
             case .officeConversion:
                 OfficeConversionSheet(model: model)
+            case .redaction:
+                PDFRedactionSheet(model: model)
+            case .forms:
+                PDFFormsSheet(model: model)
+            case .formFieldSetup:
+                FormFieldSetupSheet(model: model)
             }
         }
     }
@@ -85,6 +91,17 @@ struct ContentView: View {
             .controlSize(.small)
             .disabled(model.document == nil)
             Menu {
+                Button("Fill or Review Form Fields…", action: model.presentPDFForms)
+                    .disabled(model.document == nil)
+                Button("Add Form Field…", action: model.presentFormFieldSetup)
+                    .disabled(model.document == nil)
+            } label: {
+                Label("Forms", systemImage: "checklist")
+            }
+            .menuStyle(.borderlessButton)
+            .controlSize(.small)
+            .disabled(model.document == nil)
+            Menu {
                 Section("OCR") {
                     Button("Create Searchable PDF…", action: model.exportSearchablePDF)
                         .disabled(model.document == nil)
@@ -109,6 +126,12 @@ struct ContentView: View {
                         .disabled(model.document == nil)
                 }
                 Section("Security") {
+                    Button(model.canvasSelectionMode == .redaction ? "Stop Marking Redactions" : "Mark Area for Redaction",
+                           action: model.toggleRedactionSelection)
+                        .disabled(model.document == nil)
+                    Button("Redact or Sanitize PDF Copy…", action: model.presentRedactionReview)
+                        .disabled(model.document == nil)
+                    Divider()
                     Button("Password Protect PDF…") { model.activeSheet = .security }
                         .disabled(model.document == nil)
                     Button("Remove Document Metadata…", action: model.clearDocumentMetadata)

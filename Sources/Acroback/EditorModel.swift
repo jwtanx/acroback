@@ -13,6 +13,9 @@ enum EditorSheet: String, Identifiable {
     case compression
     case security
     case officeConversion
+    case redaction
+    case forms
+    case formFieldSetup
 
     var id: String { rawValue }
 }
@@ -21,6 +24,22 @@ struct HistoryItem: Identifiable {
     let id = UUID()
     let title: String
     let time: Date
+}
+
+struct PendingPDFRedaction: Identifiable {
+    let id = UUID()
+    let pageIndex: Int
+    let bounds: CGRect
+
+    var serviceRegion: PDFRedactionRegion {
+        PDFRedactionRegion(pageIndex: pageIndex, bounds: bounds)
+    }
+}
+
+enum CanvasSelectionMode: Equatable {
+    case redaction
+    case textField(name: String)
+    case checkBox(name: String)
 }
 
 @MainActor
@@ -45,6 +64,8 @@ final class EditorModel: ObservableObject {
     @Published var officeConversionResult: LibreOfficeConversionService.Result?
     @Published var officeConversionError: String?
     @Published var savedSignatures: [SavedSignature] = []
+    @Published var pendingRedactions: [PendingPDFRedaction] = []
+    @Published var canvasSelectionMode: CanvasSelectionMode?
 
     let fontFamilies = ["System", "Helvetica Neue", "Avenir Next", "Georgia", "Times New Roman", "Courier New"]
 

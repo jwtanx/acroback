@@ -11,3 +11,9 @@ func isStickyNote(_ annotation: PDFAnnotation) -> Bool {
     let typeName = subtype.hasPrefix("/") ? String(subtype.dropFirst()) : subtype
     return annotation.type == typeName
 }
+
+func isFormWidget(_ annotation: PDFAnnotation) -> Bool {
+    let subtype = PDFAnnotationSubtype.widget.rawValue
+    let typeName = subtype.hasPrefix("/") ? String(subtype.dropFirst()) : subtype
+    return annotation.type == typeName
+}

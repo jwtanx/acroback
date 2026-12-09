@@ -50,6 +50,11 @@ struct PDFCanvas: NSViewRepresentable {
             guard let model, let document = model.document else { return }
             if let index = document.index(for: page) as Int?, index != NSNotFound { model.selectedPage = index }
         }
+        view.onRegionSelected = { [weak model] page, bounds in
+            model?.completeCanvasRegionSelection(on: page, bounds: bounds)
+        }
+        view.regionSelectionMode = model.canvasSelectionMode
+        view.pendingRedactions = model.pendingRedactions
         model.pdfView = view
         view.document = model.document
         view.updateSelection(model.selectedAnnotation, on: model.selectedAnnotation?.page)
@@ -64,6 +69,8 @@ struct PDFCanvas: NSViewRepresentable {
             }
         }
         nsView.updateSelection(model.selectedAnnotation, on: model.selectedAnnotation?.page)
+        nsView.regionSelectionMode = model.canvasSelectionMode
+        nsView.pendingRedactions = model.pendingRedactions
         nsView.needsDisplay = true
     }
 }

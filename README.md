@@ -14,6 +14,8 @@ Acroback is a native macOS PDF workspace built with SwiftUI, AppKit, and PDFKit.
 - Replace selected embedded PDF text in its existing text object while retaining its position and formatting where the embedded font supports the replacement.
 - Run offline OCR on every page, export recognized text, or save a separate searchable PDF with invisible selectable text.
 - Add standard PDF sticky-note comments, highlights, underlines, and strikethroughs; edit comments and undo comment changes.
+- Create standard PDF text fields and checkboxes by dragging on a page, fill supported existing fields directly in the viewer, and review the document's form fields.
+- Mark rectangular regions for permanent redaction and create sanitized copies that rebuild each page from lossless raster pixels, removing the original PDF objects and metadata.
 - Convert PDF pages to PNG/JPEG/TIFF, combine images into a PDF, convert plain text or RTF to PDF, and export embedded PDF text as TXT or RTF.
 - Convert DOC/DOCX/ODT, XLS/XLSX/ODS, and PPT/PPTX/ODP files to PDF, and convert PDF to DOCX, XLSX, or PPTX when LibreOffice is installed.
 - Compress a copy by optimizing embedded images or rasterizing pages, with output byte counts and clear loss warnings.
@@ -26,6 +28,8 @@ Acroback is a native macOS PDF workspace built with SwiftUI, AppKit, and PDFKit.
 ## PDF editing limits
 
 Embedded text replacement currently supports a unique selection within one PDF text run. It changes the PDF page content, but it does not reflow surrounding paragraphs; replacements may need to fit the original line. If a subset font lacks the replacement characters, Acroback uses Helvetica at the original text object's position, size, and color. Embedded image objects cannot yet be moved. Text and images added by Acroback are movable annotations.
+
+Redacted and sanitized copies are rebuilt as lossless page images at 300 DPI. This permanently covers marked pixels and strips underlying text, links, comments, forms, attachments, and document metadata from the new file. Those pages are no longer searchable or selectable, and the source PDF remains unchanged. Form creation currently supports text fields and checkboxes; scripted calculations, validation, and submission workflows are not implemented.
 
 Office conversion requires LibreOffice installed separately; Acroback does not bundle it. Office-to-PDF and PDF-to-DOCX layout may shift. PDF-to-XLSX exports one extracted-text row per page rather than reconstructing tables. PDF-to-PPTX makes one full-page image slide per PDF page, so those slides are not editable. OCR should be run before converting scanned pages to editable Word text.
 

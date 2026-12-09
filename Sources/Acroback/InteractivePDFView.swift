@@ -7,6 +7,9 @@ final class InteractivePDFView: PDFView {
     var onAnnotationDragBegan: (() -> Void)?
     var onAnnotationDragEnded: ((PDFAnnotation, PDFPage, Bool) -> Void)?
     var onPageChange: ((PDFPage) -> Void)?
+    var onRegionSelected: ((PDFPage, CGRect) -> Void)?
+    var regionSelectionMode: CanvasSelectionMode?
+    var pendingRedactions: [PendingPDFRedaction] = []
 
     private weak var selectedAnnotation: PDFAnnotation?
     private weak var selectedPage: PDFPage?
@@ -36,7 +39,20 @@ final class InteractivePDFView: PDFView {
         var didMove = false
     }
 
+    private struct RegionSelectionDrag {
+        let page: PDFPage
+        let startPoint: CGPoint
+        var currentPoint: CGPoint
+
+        var bounds: CGRect {
+            CGRect(x: startPoint.x, y: startPoint.y,
+                   width: currentPoint.x - startPoint.x,
+                   height: currentPoint.y - startPoint.y).standardized
+        }
+    }
+
     private var annotationDrag: AnnotationDrag?
+    private var regionSelectionDrag: RegionSelectionDrag?
     private var selectionEventMonitor: Any?
     private weak var lastTextSelectionPage: PDFPage?
     private var lastTextSelectionBounds: CGRect?
@@ -63,6 +79,7 @@ final class InteractivePDFView: PDFView {
     }
 
     private func recordTextSelectionMouseEvent(_ event: NSEvent) {
+        guard regionSelectionMode == nil else { return }
         guard let window else { return }
         if let eventWindow = event.window, eventWindow !== window { return }
         let viewPoint = convert(event.locationInWindow, from: nil)
@@ -138,25 +155,53 @@ final class InteractivePDFView: PDFView {
     }
 
     func drawSelectionOverlay(in overlay: NSView) {
-        guard let viewRect = selectionRectInView else { return }
-        let rect = overlay.convert(viewRect, from: self).insetBy(dx: -1, dy: -1)
-        NSColor.systemBlue.withAlphaComponent(0.12).setFill()
-        NSBezierPath(rect: rect).fill()
-        NSColor.systemBlue.withAlphaComponent(0.92).setStroke()
-        let outline = NSBezierPath(rect: rect)
-        outline.lineWidth = 1.25
-        outline.stroke()
+        if let viewRect = selectionRectInView {
+            let rect = overlay.convert(viewRect, from: self).insetBy(dx: -1, dy: -1)
+            NSColor.systemBlue.withAlphaComponent(0.12).setFill()
+            NSBezierPath(rect: rect).fill()
+            NSColor.systemBlue.withAlphaComponent(0.92).setStroke()
+            let outline = NSBezierPath(rect: rect)
+            outline.lineWidth = 1.25
+            outline.stroke()
 
-        for handle in ResizeHandle.allCases {
-            let viewHandleRect = handleRect(for: handle, in: viewRect)
-            let handleRect = overlay.convert(viewHandleRect, from: self)
-            NSColor.white.withAlphaComponent(0.96).setFill()
-            NSBezierPath(roundedRect: handleRect, xRadius: 2, yRadius: 2).fill()
-            NSColor.systemBlue.setStroke()
-            let border = NSBezierPath(roundedRect: handleRect, xRadius: 2, yRadius: 2)
-            border.lineWidth = 1.25
-            border.stroke()
+            for handle in ResizeHandle.allCases {
+                let viewHandleRect = handleRect(for: handle, in: viewRect)
+                let handleRect = overlay.convert(viewHandleRect, from: self)
+                NSColor.white.withAlphaComponent(0.96).setFill()
+                NSBezierPath(roundedRect: handleRect, xRadius: 2, yRadius: 2).fill()
+                NSColor.systemBlue.setStroke()
+                let border = NSBezierPath(roundedRect: handleRect, xRadius: 2, yRadius: 2)
+                border.lineWidth = 1.25
+                border.stroke()
+            }
         }
+
+        guard let document else { return }
+        for redaction in pendingRedactions {
+            guard let page = document.page(at: redaction.pageIndex) else { continue }
+            drawRegion(redaction.bounds, on: page, in: overlay, color: .systemRed, alpha: 0.28)
+        }
+        if let regionSelectionDrag {
+            let color: NSColor
+            if regionSelectionMode == .redaction {
+                color = .systemRed
+            } else {
+                color = .systemBlue
+            }
+            drawRegion(regionSelectionDrag.bounds, on: regionSelectionDrag.page, in: overlay, color: color, alpha: 0.28)
+        }
+    }
+
+    private func drawRegion(_ bounds: CGRect, on page: PDFPage, in overlay: NSView,
+                            color: NSColor, alpha: CGFloat) {
+        let canvasRect = convert(bounds, from: page)
+        let rect = overlay.convert(canvasRect, from: self)
+        color.withAlphaComponent(alpha).setFill()
+        NSBezierPath(rect: rect).fill()
+        color.setStroke()
+        let outline = NSBezierPath(rect: rect)
+        outline.lineWidth = 1.5
+        outline.stroke()
     }
 
     private var selectionRectInView: CGRect? {
@@ -191,6 +236,7 @@ final class InteractivePDFView: PDFView {
         // NSView.hitTest receives a point in the superview's coordinate space;
         // PDFView's page lookup expects its own view coordinates.
         let viewPoint = superview.map { convert(point, from: $0) } ?? point
+        if regionSelectionMode != nil { return self }
         if resizeHandle(at: viewPoint) != nil || annotationHit(at: viewPoint) != nil {
             // PDFKit's page subviews otherwise receive these events first, which
             // lets FreeText's inline editor take over before we can start a drag.
@@ -201,6 +247,13 @@ final class InteractivePDFView: PDFView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        if regionSelectionMode != nil, let page = page(for: point, nearest: false) {
+            let pagePoint = convert(point, to: page)
+            regionSelectionDrag = RegionSelectionDrag(page: page, startPoint: pagePoint, currentPoint: pagePoint)
+            annotationDrag = nil
+            invalidateSelectedPage()
+            return
+        }
         if let annotation = selectedAnnotation, let page = selectedPage,
            let handle = resizeHandle(at: point) {
             onAnnotationClick?(annotation, page)
@@ -251,13 +304,22 @@ final class InteractivePDFView: PDFView {
     private func annotationHit(at viewPoint: NSPoint) -> (PDFPage, PDFAnnotation, CGPoint)? {
         guard let page = page(for: viewPoint, nearest: false) else { return nil }
         let pagePoint = convert(viewPoint, to: page)
-        guard let annotation = page.annotation(at: pagePoint) ?? page.annotations.reversed().first(where: {
-            $0.bounds.insetBy(dx: -3, dy: -3).contains(pagePoint)
+        let directAnnotation = page.annotation(at: pagePoint).flatMap { isFormWidget($0) ? nil : $0 }
+        guard let annotation = directAnnotation ?? page.annotations.reversed().first(where: {
+            !isFormWidget($0) && $0.bounds.insetBy(dx: -3, dy: -3).contains(pagePoint)
         }) else { return nil }
         return (page, annotation, pagePoint)
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if var drag = regionSelectionDrag {
+            let point = convert(event.locationInWindow, from: nil)
+            guard let page = page(for: point, nearest: true), page === drag.page else { return }
+            drag.currentPoint = convert(point, to: drag.page)
+            regionSelectionDrag = drag
+            invalidateSelectedPage()
+            return
+        }
         guard var drag = annotationDrag else {
             super.mouseDragged(with: event)
             return
@@ -294,6 +356,15 @@ final class InteractivePDFView: PDFView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if let drag = regionSelectionDrag {
+            regionSelectionDrag = nil
+            invalidateSelectedPage()
+            let clipped = drag.bounds.intersection(drag.page.bounds(for: .cropBox))
+            if clipped.width >= 3, clipped.height >= 3 {
+                onRegionSelected?(drag.page, clipped)
+            }
+            return
+        }
         if let drag = annotationDrag {
             annotationDrag = nil
             if drag.didMove {

@@ -20,6 +20,8 @@ extension EditorModel {
     }
 
     private func resetTransientEditorState() {
+        pendingRedactions.removeAll()
+        canvasSelectionMode = nil
         selectedAnnotation = nil
         selectedAnnotationPageIndex = nil
         annotationBeingEdited = nil
