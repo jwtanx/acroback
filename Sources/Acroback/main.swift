@@ -1,5 +1,6 @@
 import AppKit
 import AcrobackPDFiumBridge
+import AcrobackTextCore
 import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -27,6 +28,26 @@ enum ImageExportFormat: String, CaseIterable, Identifiable {
         case .png: .png
         case .jpeg: .jpeg
         case .tiff: .tiff
+        }
+    }
+}
+
+private let maximumImageExportPixelCount: CGFloat = 100_000_000
+
+private enum ImageExportFailure: LocalizedError {
+    case invalidPage(Int)
+    case invalidPageSize(Int)
+    case bitmapCreation(Int)
+    case contextCreation(Int)
+    case imageEncoding(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidPage(let page): "Could not read page \(page)."
+        case .invalidPageSize(let page): "Page \(page) is too large at this resolution. Lower the export resolution and try again."
+        case .bitmapCreation(let page): "Could not allocate an image for page \(page). Lower the export resolution and try again."
+        case .contextCreation(let page): "Could not create a drawing context for page \(page)."
+        case .imageEncoding(let page): "Could not encode page \(page) as the selected image format."
         }
     }
 }
@@ -153,6 +174,26 @@ private struct RecognizedPDFText {
     let bounds: CGRect
 }
 
+private func recognizedTextRanges(in text: String) -> [Range<String.Index>] {
+    var ranges: [Range<String.Index>] = []
+    var wordStart: String.Index?
+
+    for index in text.indices {
+        if text[index].isWhitespace {
+            if let start = wordStart {
+                ranges.append(start..<index)
+                wordStart = nil
+            }
+        } else if wordStart == nil {
+            wordStart = index
+        }
+    }
+    if let wordStart {
+        ranges.append(wordStart..<text.endIndex)
+    }
+    return ranges
+}
+
 private func renderedPageImage(_ page: PDFPage) -> CGImage? {
     let pageBounds = page.bounds(for: .mediaBox)
     guard !pageBounds.isEmpty else { return nil }
@@ -193,50 +234,48 @@ private func recognizedText(in page: PDFPage, bounds: CGRect) -> RecognizedPDFTe
         return nil
     }
 
-    let observations = (request.results ?? []).filter { observation in
-        let box = observation.boundingBox
-        let imageMinX = cropRect.minX + box.minX * cropRect.width
-        let imageMaxX = cropRect.minX + box.maxX * cropRect.width
-        let imageTopY = cropRect.minY + (1 - box.maxY) * cropRect.height
-        let imageBottomY = cropRect.minY + (1 - box.minY) * cropRect.height
-        let recognizedBounds = CGRect(
-            x: pageBounds.minX + imageMinX / scaleX,
-            y: pageBounds.maxY - imageBottomY / scaleY,
-            width: (imageMaxX - imageMinX) / scaleX,
-            height: (imageBottomY - imageTopY) / scaleY
-        )
-        let overlap = recognizedBounds.intersection(bounds)
-        guard !overlap.isNull, !overlap.isEmpty else { return false }
-        return overlap.width / max(1, recognizedBounds.width) >= 0.15 &&
-            overlap.height / max(1, recognizedBounds.height) >= 0.15
-    }.sorted {
+    let observations = (request.results ?? []).sorted {
             if abs($0.boundingBox.midY - $1.boundingBox.midY) > 0.02 {
                 return $0.boundingBox.midY > $1.boundingBox.midY
             }
             return $0.boundingBox.minX < $1.boundingBox.minX
         }
-    let lines = observations
-        .compactMap { $0.topCandidates(1).first?.string }
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty }
-    let text = lines.joined(separator: "\n")
-    guard !text.isEmpty else { return nil }
 
-    let textBounds = observations.reduce(CGRect.null) { current, observation in
-        let box = observation.boundingBox
-        let imageMinX = cropRect.minX + box.minX * cropRect.width
-        let imageMaxX = cropRect.minX + box.maxX * cropRect.width
-        let imageTopY = cropRect.minY + (1 - box.maxY) * cropRect.height
-        let imageBottomY = cropRect.minY + (1 - box.minY) * cropRect.height
-        let recognizedBounds = CGRect(
+    func mappedPageBounds(for normalizedBounds: CGRect) -> CGRect {
+        let imageMinX = cropRect.minX + normalizedBounds.minX * cropRect.width
+        let imageMaxX = cropRect.minX + normalizedBounds.maxX * cropRect.width
+        let imageTopY = cropRect.minY + (1 - normalizedBounds.maxY) * cropRect.height
+        let imageBottomY = cropRect.minY + (1 - normalizedBounds.minY) * cropRect.height
+        return CGRect(
             x: pageBounds.minX + imageMinX / scaleX,
             y: pageBounds.maxY - imageBottomY / scaleY,
             width: (imageMaxX - imageMinX) / scaleX,
             height: (imageBottomY - imageTopY) / scaleY
         )
-        return current.isNull ? recognizedBounds : current.union(recognizedBounds)
     }
-    return textBounds.isNull ? nil : RecognizedPDFText(string: text, bounds: textBounds)
+
+    var selectedLines: [String] = []
+    var selectedBounds = CGRect.null
+    for observation in observations {
+        guard let candidate = observation.topCandidates(1).first else { continue }
+        var selectedWords: [String] = []
+        for range in recognizedTextRanges(in: candidate.string) {
+            guard let rangeBox = try? candidate.boundingBox(for: range) else { continue }
+            let wordBounds = mappedPageBounds(for: rangeBox.boundingBox)
+            let overlap = wordBounds.intersection(bounds)
+            guard !overlap.isNull, !overlap.isEmpty,
+                  overlap.width / max(1, wordBounds.width) >= 0.25,
+                  overlap.height / max(1, wordBounds.height) >= 0.15 else { continue }
+            selectedWords.append(String(candidate.string[range]))
+            selectedBounds = selectedBounds.isNull ? wordBounds : selectedBounds.union(wordBounds)
+        }
+        if !selectedWords.isEmpty {
+            selectedLines.append(selectedWords.joined(separator: " "))
+        }
+    }
+
+    guard !selectedLines.isEmpty, !selectedBounds.isNull else { return nil }
+    return RecognizedPDFText(string: selectedLines.joined(separator: "\n"), bounds: selectedBounds)
 }
 
 private func uniformBackgroundColor(on page: PDFPage, around textBounds: CGRect) -> NSColor? {
@@ -273,25 +312,6 @@ private func uniformBackgroundColor(on page: PDFPage, around textBounds: CGRect)
         max(abs(sample.redComponent - red), abs(sample.greenComponent - green), abs(sample.blueComponent - blue)) < 0.12
     }
     return isUniform ? color : nil
-}
-
-private func isReadablePDFText(_ text: String) -> Bool {
-    let visible = text.filter { !$0.isWhitespace }
-    guard !visible.isEmpty else { return false }
-    let lettersAndNumbers = visible.filter { $0.isLetter || $0.isNumber }
-    return Double(lettersAndNumbers.count) / Double(visible.count) >= 0.45
-}
-
-private func normalizedTextForComparison(_ text: String) -> String {
-    text.lowercased().filter { $0.isLetter || $0.isNumber }
-}
-
-private func extractedTextMatchesOCR(_ extractedText: String, _ recognizedText: String?) -> Bool {
-    guard let recognizedText else { return false }
-    let extracted = normalizedTextForComparison(extractedText)
-    let recognized = normalizedTextForComparison(recognizedText)
-    guard !extracted.isEmpty, !recognized.isEmpty else { return false }
-    return extracted.contains(recognized) || recognized.contains(extracted)
 }
 
 @main
@@ -349,6 +369,7 @@ final class EditorModel: ObservableObject {
     private struct Snapshot {
         let data: Data
         let description: String
+        let selectedPage: Int
     }
     private var snapshots: [Snapshot] = []
     private var sourcePDFData: Data?
@@ -487,11 +508,26 @@ final class EditorModel: ObservableObject {
         load(url)
     }
 
+    private func resetTransientEditorState() {
+        selectedAnnotation = nil
+        selectedAnnotationPageIndex = nil
+        annotationBeingEdited = nil
+        embeddedTextBeingEdited = nil
+        embeddedTextSelectionBounds = nil
+        embeddedTextOverlayBounds = nil
+        embeddedTextNeedsOverlayReplacement = false
+        embeddedTextPageIndex = nil
+        textDraft = ""
+        activeSheet = nil
+        pdfView?.clearSelection()
+    }
+
     func load(_ url: URL) {
         guard let pdf = PDFDocument(url: url) else {
             status = "Could not open that PDF."
             return
         }
+        resetTransientEditorState()
         document = pdf
         fileURL = url
         sourcePDFData = try? Data(contentsOf: url)
@@ -499,8 +535,6 @@ final class EditorModel: ObservableObject {
         selectedPage = 0
         snapshots.removeAll()
         history.removeAll()
-        selectedAnnotation = nil
-        selectedAnnotationPageIndex = nil
         revision += 1
         status = "\(pdf.pageCount) pages · \(url.lastPathComponent)"
     }
@@ -538,8 +572,11 @@ final class EditorModel: ObservableObject {
         panel.allowedContentTypes = [.pdf]
         panel.directoryURL = fileURL?.deletingLastPathComponent()
         panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "Document") + " copy.pdf"
-        guard panel.runModal() == .OK, let url = panel.url,
-              let data = document.dataRepresentation() else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = document.dataRepresentation() else {
+            status = "Could not encode the PDF."
+            return
+        }
         do {
             try data.write(to: url, options: .atomic)
             fileURL = url
@@ -552,17 +589,18 @@ final class EditorModel: ObservableObject {
     func checkpoint(_ description: String) {
         guard let data = document?.dataRepresentation() else { return }
         hasAppChangesSinceSource = true
-        snapshots.append(Snapshot(data: data, description: description))
+        snapshots.append(Snapshot(data: data, description: description, selectedPage: selectedPage))
         history.insert(HistoryItem(title: description, time: Date()), at: 0)
         if snapshots.count > 25 { snapshots.removeFirst() }
         if history.count > 25 { history.removeLast() }
     }
 
     func undo() {
-        guard let last = snapshots.popLast(), let restored = PDFDocument(data: last.data) else { return }
+        guard let last = snapshots.last, let restored = PDFDocument(data: last.data) else { return }
+        snapshots.removeLast()
+        resetTransientEditorState()
         document = restored
-        selectedAnnotation = nil
-        selectedAnnotationPageIndex = nil
+        selectedPage = min(last.selectedPage, max(0, restored.pageCount - 1))
         revision += 1
         if !history.isEmpty { history.removeFirst() }
         hasAppChangesSinceSource = true
@@ -600,9 +638,18 @@ final class EditorModel: ObservableObject {
 
     func deleteSelectedPage() {
         guard let document, document.pageCount > 1, selectedPage < document.pageCount else { return }
+        let removedIndex = selectedPage
         checkpoint("Removed page \(selectedPage + 1)")
-        document.removePage(at: selectedPage)
+        document.removePage(at: removedIndex)
+        if selectedAnnotationPageIndex == removedIndex {
+            selectedAnnotation = nil
+            selectedAnnotationPageIndex = nil
+        } else if let annotationPageIndex = selectedAnnotationPageIndex,
+                  annotationPageIndex > removedIndex {
+            selectedAnnotationPageIndex = annotationPageIndex - 1
+        }
         selectedPage = min(selectedPage, document.pageCount - 1)
+        if let page = document.page(at: selectedPage) { pdfView?.go(to: page) }
         revision += 1
         status = "Removed a page · \(document.pageCount) pages left"
     }
@@ -612,6 +659,9 @@ final class EditorModel: ObservableObject {
         let newIndex = selectedPage + delta
         guard newIndex >= 0, newIndex < document.pageCount else { return }
         checkpoint("Moved page \(selectedPage + 1) to position \(newIndex + 1)")
+        if selectedAnnotationPageIndex == selectedPage {
+            selectedAnnotationPageIndex = newIndex
+        }
         document.removePage(at: selectedPage)
         document.insert(page, at: newIndex)
         selectedPage = newIndex
@@ -1022,13 +1072,36 @@ final class EditorModel: ObservableObject {
         let indices: [Int] = selectedPageOnly ? [selectedPage] : Array(0..<document.pageCount)
         do {
             for index in indices {
-                guard let page = document.page(at: index) else { continue }
+                guard let page = document.page(at: index) else { throw ImageExportFailure.invalidPage(index + 1) }
                 let bounds = page.bounds(for: .mediaBox)
-                let size = NSSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
-                let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+                let pixelWidth = ceil(bounds.width * scale)
+                let pixelHeight = ceil(bounds.height * scale)
+                let pixelCount = pixelWidth * pixelHeight
+                guard bounds.width.isFinite, bounds.height.isFinite,
+                      pixelWidth.isFinite, pixelHeight.isFinite,
+                      pixelCount.isFinite, pixelCount <= maximumImageExportPixelCount,
+                      pixelWidth >= 1, pixelHeight >= 1,
+                      pixelWidth < CGFloat(Int.max), pixelHeight < CGFloat(Int.max) else {
+                    throw ImageExportFailure.invalidPageSize(index + 1)
+                }
+                let size = NSSize(width: pixelWidth, height: pixelHeight)
+                guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
+                                                 pixelsWide: Int(pixelWidth),
+                                                 pixelsHigh: Int(pixelHeight),
+                                                 bitsPerSample: 8,
+                                                 samplesPerPixel: 4,
+                                                 hasAlpha: true,
+                                                 isPlanar: false,
+                                                 colorSpaceName: .deviceRGB,
+                                                 bytesPerRow: 0,
+                                                 bitsPerPixel: 0) else {
+                    throw ImageExportFailure.bitmapCreation(index + 1)
+                }
                 rep.size = size
+                guard let graphicsContext = NSGraphicsContext(bitmapImageRep: rep) else {
+                    throw ImageExportFailure.contextCreation(index + 1)
+                }
                 NSGraphicsContext.saveGraphicsState()
-                let graphicsContext = NSGraphicsContext(bitmapImageRep: rep)!
                 NSGraphicsContext.current = graphicsContext
                 graphicsContext.imageInterpolation = .high
                 NSColor.white.setFill()
@@ -1039,7 +1112,9 @@ final class EditorModel: ObservableObject {
                 NSGraphicsContext.restoreGraphicsState()
                 var properties: [NSBitmapImageRep.PropertyKey: Any] = [:]
                 if format == .jpeg { properties[.compressionFactor] = min(1, max(0.1, quality)) }
-                guard let data = rep.representation(using: format.bitmapType, properties: properties) else { continue }
+                guard let data = rep.representation(using: format.bitmapType, properties: properties) else {
+                    throw ImageExportFailure.imageEncoding(index + 1)
+                }
                 let output = folder.appendingPathComponent(String(format: "page-%03d.%@", index + 1, format.fileExtension))
                 try data.write(to: output, options: .atomic)
             }
@@ -1667,6 +1742,9 @@ struct PDFCanvas: NSViewRepresentable {
     func updateNSView(_ nsView: InteractivePDFView, context: Context) {
         if nsView.document !== model.document {
             nsView.document = model.document
+            if let document = model.document, let page = document.page(at: model.selectedPage) {
+                nsView.go(to: page)
+            }
         }
         nsView.updateSelection(model.selectedAnnotation, on: model.selectedAnnotation?.page)
         nsView.needsDisplay = true
@@ -1945,7 +2023,11 @@ final class InteractivePDFView: PDFView {
         }
         switch drag.operation {
         case .move:
-            drag.annotation.bounds = drag.startingBounds.offsetBy(dx: dx, dy: dy)
+            drag.annotation.bounds = movedBounds(
+                from: drag.startingBounds,
+                by: CGPoint(x: dx, y: dy),
+                pageBounds: drag.page.bounds(for: .mediaBox)
+            )
         case .resize(let handle):
             drag.annotation.bounds = resizedBounds(
                 from: drag.startingBounds,
@@ -1975,6 +2057,18 @@ final class InteractivePDFView: PDFView {
     private func isResize(_ operation: DragOperation) -> Bool {
         if case .resize = operation { return true }
         return false
+    }
+
+    private func movedBounds(from startingBounds: CGRect, by delta: CGPoint, pageBounds: CGRect) -> CGRect {
+        let proposed = startingBounds.offsetBy(dx: delta.x, dy: delta.y)
+        let maxX = max(pageBounds.minX, pageBounds.maxX - proposed.width)
+        let maxY = max(pageBounds.minY, pageBounds.maxY - proposed.height)
+        return CGRect(
+            x: min(max(proposed.minX, pageBounds.minX), maxX),
+            y: min(max(proposed.minY, pageBounds.minY), maxY),
+            width: proposed.width,
+            height: proposed.height
+        )
     }
 
     private func resizedBounds(from startingBounds: CGRect, by delta: CGPoint, with handle: ResizeHandle,

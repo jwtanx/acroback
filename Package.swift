@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "Acroback", targets: ["Acroback"])],
     targets: [
+        .target(name: "AcrobackTextCore"),
         .binaryTarget(
             name: "PDFiumFramework",
             url: "https://github.com/espresso3389/pdfium-xcframework/releases/download/v158.0.8125.0-20261029-150241-20261029-151327/PDFium-chromium-8125-20261029-151327.xcframework.zip",
@@ -20,9 +21,13 @@ let package = Package(
         ),
         .executableTarget(
             name: "Acroback",
-            dependencies: ["AcrobackPDFiumBridge"],
+            dependencies: ["AcrobackPDFiumBridge", "AcrobackTextCore"],
             path: "Sources/Acroback",
             swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
+            name: "AcrobackTextCoreTests",
+            dependencies: ["AcrobackTextCore", "AcrobackPDFiumBridge"]
         )
     ]
 )

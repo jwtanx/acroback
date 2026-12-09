@@ -45,6 +45,11 @@ static int AcrobackWriteBlock(FPDF_FILEWRITE *fileWrite,
                               const void *data,
                               unsigned long size) {
     AcrobackMemoryWriter *writer = (AcrobackMemoryWriter *)fileWrite;
+    if (size == 0) return writer->failed ? 0 : 1;
+    if (data == NULL) {
+        writer->failed = 1;
+        return 0;
+    }
     if (writer->failed || (size_t)size > SIZE_MAX - writer->length) {
         writer->failed = 1;
         return 0;
@@ -93,7 +98,6 @@ static size_t AcrobackCountMatches(const uint16_t *haystack,
         if (memcmp(haystack + offset, needle, needleLength * sizeof(uint16_t)) == 0) {
             if (count == 0 && firstOffset != NULL) *firstOffset = offset;
             count++;
-            offset += needleLength - 1;
         }
     }
     return count;
