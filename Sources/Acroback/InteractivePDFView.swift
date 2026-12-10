@@ -2,13 +2,57 @@ import AppKit
 import PDFKit
 
 final class InteractivePDFView: PDFView {
+    static let selectionCrosshairCursor: NSCursor = {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size)
+        image.lockFocus()
+
+        func makeCrosshairPath(lineWidth: CGFloat) -> NSBezierPath {
+            let center: CGFloat = 9
+            let gap: CGFloat = 1.5
+            let edge: CGFloat = 1
+            let path = NSBezierPath()
+            path.lineWidth = lineWidth
+            path.lineCapStyle = .square
+            path.move(to: CGPoint(x: edge, y: center))
+            path.line(to: CGPoint(x: center - gap, y: center))
+            path.move(to: CGPoint(x: center + gap, y: center))
+            path.line(to: CGPoint(x: size.width - edge, y: center))
+            path.move(to: CGPoint(x: center, y: edge))
+            path.line(to: CGPoint(x: center, y: center - gap))
+            path.move(to: CGPoint(x: center, y: center + gap))
+            path.line(to: CGPoint(x: center, y: size.height - edge))
+            return path
+        }
+
+        NSColor.black.setStroke()
+        makeCrosshairPath(lineWidth: 3).stroke()
+        NSColor.white.setStroke()
+        makeCrosshairPath(lineWidth: 1).stroke()
+        image.unlockFocus()
+        return NSCursor(image: image, hotSpot: NSPoint(x: 9, y: 9))
+    }()
+
     var onAnnotationClick: ((PDFAnnotation?, PDFPage?) -> Void)?
     var onAnnotationDoubleClick: ((PDFAnnotation, PDFPage) -> Void)?
     var onAnnotationDragBegan: (() -> Void)?
     var onAnnotationDragEnded: ((PDFAnnotation, PDFPage, Bool) -> Void)?
+    var onDeleteSelectedObject: (() -> Void)?
     var onPageChange: ((PDFPage) -> Void)?
     var onRegionSelected: ((PDFPage, CGRect) -> Void)?
-    var regionSelectionMode: CanvasSelectionMode?
+    var onRedactionMarkRemove: ((UUID) -> Void)?
+    var rectangleDrawingColor: NSColor = .systemBlue
+    var rectangleDrawingFillColor = NSColor.systemBlue.withAlphaComponent(0.18)
+    var rectangleDrawingBorderWidth: CGFloat = 2
+    var regionSelectionMode: CanvasSelectionMode? {
+        didSet {
+            guard oldValue != regionSelectionMode else { return }
+            window?.invalidateCursorRects(for: self)
+            window?.invalidateCursorRects(for: selectionOverlay)
+            setCanvasCursorIfPointerIsInside()
+            invalidateSelectedPage()
+        }
+    }
     var pendingRedactions: [PendingPDFRedaction] = []
 
     private weak var selectedAnnotation: PDFAnnotation?
@@ -54,17 +98,64 @@ final class InteractivePDFView: PDFView {
     private var annotationDrag: AnnotationDrag?
     private var regionSelectionDrag: RegionSelectionDrag?
     private var selectionEventMonitor: Any?
-    private weak var lastTextSelectionPage: PDFPage?
-    private var lastTextSelectionBounds: CGRect?
-    private var textSelectionDrag: (page: PDFPage, start: CGPoint, current: CGPoint)?
+    private var cursorTrackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        installCursorTrackingArea()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        installCursorTrackingArea()
+    }
+
+    private func installCursorTrackingArea() {
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self,
+                                  userInfo: nil)
+        addTrackingArea(area)
+        cursorTrackingArea = area
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        guard selectedAnnotation != nil, (event.keyCode == 51 || event.keyCode == 117) else {
+            super.keyDown(with: event)
+            return
+        }
+        onDeleteSelectedObject?()
+        updateSelection(nil, on: nil)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        window?.invalidateCursorRects(for: self)
+        setCanvasCursorIfPointerIsInside()
         guard window != nil, selectionEventMonitor == nil else { return }
-        selectionEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
-            self?.recordTextSelectionMouseEvent(event)
+        selectionEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, event.window === self.window else { return event }
+            if self.removeRedactionMark(at: event) {
+                return nil
+            }
             return event
         }
+    }
+
+    func setCanvasCursor() {
+        (regionSelectionMode == nil ? NSCursor.arrow : Self.selectionCrosshairCursor).set()
+    }
+
+    private func setCanvasCursorIfPointerIsInside() {
+        guard let window else { return }
+        let pointer = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if bounds.contains(pointer) { setCanvasCursor() }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        setCanvasCursor()
     }
 
     deinit {
@@ -74,54 +165,26 @@ final class InteractivePDFView: PDFView {
     }
 
     func textSelectionBounds(on page: PDFPage) -> CGRect? {
-        guard lastTextSelectionPage === page else { return nil }
-        return lastTextSelectionBounds
+        guard let selection = currentSelection,
+              selection.pages.contains(where: { $0 === page }) else { return nil }
+        let bounds = selection.bounds(for: page).standardized
+        return bounds.isNull || bounds.isEmpty ? nil : bounds
     }
 
-    private func recordTextSelectionMouseEvent(_ event: NSEvent) {
-        guard regionSelectionMode == nil else { return }
-        guard let window else { return }
-        if let eventWindow = event.window, eventWindow !== window { return }
-        let viewPoint = convert(event.locationInWindow, from: nil)
+    func removeRedactionMark(at event: NSEvent) -> Bool {
+        guard !pendingRedactions.isEmpty,
+              let window,
+              let contentView = window.contentView else { return false }
 
-        switch event.type {
-        case .leftMouseDown:
-            // The local monitor also sees clicks on the toolbar. Preserve the
-            // last PDF drag selection when the user clicks Edit Text there.
-            guard bounds.contains(viewPoint) else { return }
-            textSelectionDrag = nil
-            lastTextSelectionPage = nil
-            lastTextSelectionBounds = nil
-            if resizeHandle(at: viewPoint) != nil || annotationHit(at: viewPoint) != nil { return }
-            guard let page = page(for: viewPoint, nearest: false) else { return }
-            let pagePoint = convert(viewPoint, to: page)
-            textSelectionDrag = (page, pagePoint, pagePoint)
-        case .leftMouseDragged:
-            guard let drag = textSelectionDrag,
-                  let page = page(for: viewPoint, nearest: true),
-                  page === drag.page else { return }
-            textSelectionDrag = (drag.page, drag.start, convert(viewPoint, to: drag.page))
-        case .leftMouseUp:
-            guard let drag = textSelectionDrag else { return }
-            textSelectionDrag = nil
-            guard let page = page(for: viewPoint, nearest: true), page === drag.page else { return }
-            let end = convert(viewPoint, to: drag.page)
-            var selection = CGRect(x: drag.start.x, y: drag.start.y,
-                                   width: end.x - drag.start.x, height: end.y - drag.start.y).standardized
-            guard selection.width + selection.height > 3 else { return }
-            if selection.width < 3 {
-                selection = CGRect(x: selection.midX - 2, y: selection.minY,
-                                   width: 4, height: selection.height)
-            }
-            if selection.height < 3 {
-                selection = CGRect(x: selection.minX, y: selection.midY - 8,
-                                   width: selection.width, height: 16)
-            }
-            lastTextSelectionPage = drag.page
-            lastTextSelectionBounds = selection
-        default:
-            break
-        }
+        let parentPoint = contentView.superview?.convert(event.locationInWindow, from: nil)
+            ?? contentView.convert(event.locationInWindow, from: nil)
+        guard let targetView = contentView.hitTest(parentPoint),
+              targetView === self || targetView.isDescendant(of: self) else { return false }
+
+        let overlayPoint = selectionOverlay.convert(event.locationInWindow, from: nil)
+        guard let id = redactionMarkID(at: overlayPoint, in: selectionOverlay) else { return false }
+        onRedactionMarkRemove?(id)
+        return true
     }
 
     func updateSelection(_ annotation: PDFAnnotation?, on page: PDFPage?) {
@@ -154,6 +217,15 @@ final class InteractivePDFView: PDFView {
         selectionOverlay.needsDisplay = true
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: regionSelectionMode == nil ? .arrow : Self.selectionCrosshairCursor)
+    }
+
+    func resetSelectionCursorRects(in overlay: NSView) {
+        overlay.addCursorRect(overlay.bounds, cursor: regionSelectionMode == nil ? .arrow : Self.selectionCrosshairCursor)
+    }
+
     func drawSelectionOverlay(in overlay: NSView) {
         if let viewRect = selectionRectInView {
             let rect = overlay.convert(viewRect, from: self).insetBy(dx: -1, dy: -1)
@@ -179,21 +251,29 @@ final class InteractivePDFView: PDFView {
         guard let document else { return }
         for redaction in pendingRedactions {
             guard let page = document.page(at: redaction.pageIndex) else { continue }
-            drawRegion(redaction.bounds, on: page, in: overlay, color: .systemRed, alpha: 0.28)
+            let rect = drawRegion(redaction.bounds, on: page, in: overlay, color: .systemRed, alpha: 0.28)
+            drawRedactionRemoveButton(for: rect)
         }
         if let regionSelectionDrag {
-            let color: NSColor
-            if regionSelectionMode == .redaction {
-                color = .systemRed
+            if regionSelectionMode == .rectangle {
+                let canvasRect = convert(regionSelectionDrag.bounds, from: regionSelectionDrag.page)
+                let rect = overlay.convert(canvasRect, from: self)
+                rectangleDrawingFillColor.setFill()
+                NSBezierPath(rect: rect).fill()
+                rectangleDrawingColor.setStroke()
+                let border = NSBezierPath(rect: rect)
+                border.lineWidth = max(0.5, rectangleDrawingBorderWidth)
+                border.stroke()
             } else {
-                color = .systemBlue
+                let color: NSColor = regionSelectionMode == .redaction ? .systemRed : .systemBlue
+                _ = drawRegion(regionSelectionDrag.bounds, on: regionSelectionDrag.page, in: overlay,
+                               color: color, alpha: 0.28)
             }
-            drawRegion(regionSelectionDrag.bounds, on: regionSelectionDrag.page, in: overlay, color: color, alpha: 0.28)
         }
     }
 
     private func drawRegion(_ bounds: CGRect, on page: PDFPage, in overlay: NSView,
-                            color: NSColor, alpha: CGFloat) {
+                            color: NSColor, alpha: CGFloat) -> CGRect {
         let canvasRect = convert(bounds, from: page)
         let rect = overlay.convert(canvasRect, from: self)
         color.withAlphaComponent(alpha).setFill()
@@ -202,6 +282,48 @@ final class InteractivePDFView: PDFView {
         let outline = NSBezierPath(rect: rect)
         outline.lineWidth = 1.5
         outline.stroke()
+        return rect
+    }
+
+    private func redactionRemoveButtonRect(for rect: CGRect) -> CGRect {
+        let diameter: CGFloat = 12
+        return CGRect(x: rect.maxX - diameter * 0.7, y: rect.maxY - diameter * 0.3,
+                      width: diameter, height: diameter)
+    }
+
+    private func redactionRemoveButtonHitRect(for rect: CGRect) -> CGRect {
+        let diameter: CGFloat = 18
+        let center = CGPoint(x: rect.maxX - 2, y: rect.maxY + 2)
+        return CGRect(x: center.x - diameter / 2, y: center.y - diameter / 2,
+                      width: diameter, height: diameter)
+    }
+
+    private func drawRedactionRemoveButton(for rect: CGRect) {
+        let buttonRect = redactionRemoveButtonRect(for: rect)
+        NSColor.systemRed.setFill()
+        NSBezierPath(ovalIn: buttonRect).fill()
+        NSColor.white.setStroke()
+        let cross = NSBezierPath()
+        cross.lineWidth = 1.25
+        cross.lineCapStyle = .round
+        cross.move(to: CGPoint(x: buttonRect.minX + 3.5, y: buttonRect.minY + 3.5))
+        cross.line(to: CGPoint(x: buttonRect.maxX - 3.5, y: buttonRect.maxY - 3.5))
+        cross.move(to: CGPoint(x: buttonRect.minX + 3.5, y: buttonRect.maxY - 3.5))
+        cross.line(to: CGPoint(x: buttonRect.maxX - 3.5, y: buttonRect.minY + 3.5))
+        cross.stroke()
+    }
+
+    func redactionMarkID(at point: NSPoint, in overlay: NSView) -> UUID? {
+        guard let document else { return nil }
+        for mark in pendingRedactions.reversed() {
+            guard let page = document.page(at: mark.pageIndex) else { continue }
+            let canvasRect = convert(mark.bounds, from: page)
+            let overlayRect = overlay.convert(canvasRect, from: self)
+            if redactionRemoveButtonHitRect(for: overlayRect).contains(point) {
+                return mark.id
+            }
+        }
+        return nil
     }
 
     private var selectionRectInView: CGRect? {
@@ -248,6 +370,7 @@ final class InteractivePDFView: PDFView {
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if regionSelectionMode != nil, let page = page(for: point, nearest: false) {
+            window?.makeFirstResponder(self)
             let pagePoint = convert(point, to: page)
             regionSelectionDrag = RegionSelectionDrag(page: page, startPoint: pagePoint, currentPoint: pagePoint)
             annotationDrag = nil
@@ -267,6 +390,7 @@ final class InteractivePDFView: PDFView {
             return
         }
         if let (page, annotation, pagePoint) = annotationHit(at: point) {
+            window?.makeFirstResponder(self)
             onAnnotationClick?(annotation, page)
             onPageChange?(page)
             selectedAnnotation = annotation
@@ -304,11 +428,16 @@ final class InteractivePDFView: PDFView {
     private func annotationHit(at viewPoint: NSPoint) -> (PDFPage, PDFAnnotation, CGPoint)? {
         guard let page = page(for: viewPoint, nearest: false) else { return nil }
         let pagePoint = convert(viewPoint, to: page)
-        let directAnnotation = page.annotation(at: pagePoint).flatMap { isFormWidget($0) ? nil : $0 }
+        let directAnnotation = page.annotation(at: pagePoint).flatMap { isInteractiveAnnotation($0) ? $0 : nil }
         guard let annotation = directAnnotation ?? page.annotations.reversed().first(where: {
-            !isFormWidget($0) && $0.bounds.insetBy(dx: -3, dy: -3).contains(pagePoint)
+            isInteractiveAnnotation($0) && $0.bounds.insetBy(dx: -3, dy: -3).contains(pagePoint)
         }) else { return nil }
         return (page, annotation, pagePoint)
+    }
+
+    private func isInteractiveAnnotation(_ annotation: PDFAnnotation) -> Bool {
+        isFreeTextAnnotation(annotation) || isStickyNote(annotation) || annotation is ImagePDFAnnotation
+            || annotation.type == PDFAnnotationSubtype.square.rawValue.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     override func mouseDragged(with event: NSEvent) {

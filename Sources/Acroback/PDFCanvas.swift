@@ -46,6 +46,7 @@ struct PDFCanvas: NSViewRepresentable {
         view.onAnnotationDragEnded = { [weak model] annotation, page, resized in
             model?.annotationDragEnded(annotation, on: page, resized: resized)
         }
+        view.onDeleteSelectedObject = { [weak model] in model?.deleteSelectedAnnotation() }
         view.onPageChange = { [weak model] page in
             guard let model, let document = model.document else { return }
             if let index = document.index(for: page) as Int?, index != NSNotFound { model.selectedPage = index }
@@ -53,7 +54,13 @@ struct PDFCanvas: NSViewRepresentable {
         view.onRegionSelected = { [weak model] page, bounds in
             model?.completeCanvasRegionSelection(on: page, bounds: bounds)
         }
+        view.onRedactionMarkRemove = { [weak model] id in
+            model?.removePendingRedaction(id: id)
+        }
         view.regionSelectionMode = model.canvasSelectionMode
+        view.rectangleDrawingColor = NSColor(model.rectangleBorderColor)
+        view.rectangleDrawingFillColor = NSColor(model.rectangleFillColor)
+        view.rectangleDrawingBorderWidth = CGFloat(model.rectangleBorderWidth)
         view.pendingRedactions = model.pendingRedactions
         model.pdfView = view
         view.document = model.document
@@ -70,6 +77,9 @@ struct PDFCanvas: NSViewRepresentable {
         }
         nsView.updateSelection(model.selectedAnnotation, on: model.selectedAnnotation?.page)
         nsView.regionSelectionMode = model.canvasSelectionMode
+        nsView.rectangleDrawingColor = NSColor(model.rectangleBorderColor)
+        nsView.rectangleDrawingFillColor = NSColor(model.rectangleFillColor)
+        nsView.rectangleDrawingBorderWidth = CGFloat(model.rectangleBorderWidth)
         nsView.pendingRedactions = model.pendingRedactions
         nsView.needsDisplay = true
     }

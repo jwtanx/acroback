@@ -1,6 +1,7 @@
 import AppKit
 import AcrobackPDFFeatures
 import PDFKit
+import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
@@ -26,13 +27,43 @@ extension EditorModel {
     }
 
     func removePendingRedaction(id: UUID) {
+        let previousCount = pendingRedactions.count
         pendingRedactions.removeAll { $0.id == id }
+        guard pendingRedactions.count != previousCount else { return }
+        status = pendingRedactions.isEmpty
+            ? "Removed the last redaction mark"
+            : "Removed a redaction mark · \(pendingRedactions.count) remain"
+    }
+
+    func cancelRedactionWorkflow() {
+        canvasSelectionMode = nil
+        pendingRedactions.removeAll()
+        status = "Redaction marking canceled"
     }
 
     func presentPDFForms() {
         guard document != nil else { return }
         canvasSelectionMode = nil
         activeSheet = .forms
+    }
+
+    func startRectanglePlacement() {
+        guard document != nil else { return }
+        canvasSelectionMode = .rectangle
+        activeSheet = nil
+        status = "Drag across the page to draw a rectangle · adjust its style from the toolbar"
+    }
+
+    func pickRectangleColor() {
+        guard document != nil else { return }
+        NSColorSampler().show { [weak self] sampledColor in
+            guard let self, let sampledColor else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.rectangleBorderColor = Color(nsColor: sampledColor)
+                self.status = "Rectangle border color sampled from the screen"
+            }
+        }
     }
 
     func presentFormFieldSetup() {
@@ -59,6 +90,8 @@ extension EditorModel {
             suffix += 1
         }
         switch kind {
+        case .rectangle:
+            return
         case .textField:
             canvasSelectionMode = .textField(name: uniqueName)
         case .checkBox:
@@ -82,6 +115,24 @@ extension EditorModel {
         case .redaction:
             pendingRedactions.append(PendingPDFRedaction(pageIndex: pageIndex, bounds: selection))
             status = "Marked page \(pageIndex + 1) · \(pendingRedactions.count) redaction region(s)"
+        case .rectangle:
+            guard selection.width >= 4, selection.height >= 4 else {
+                status = "Make the rectangle at least 4 by 4 points. Drag again to draw it."
+                return
+            }
+            checkpoint("Drew rectangle")
+            let annotation = PDFAnnotation(bounds: selection, forType: .square, withProperties: nil)
+            annotation.color = NSColor(rectangleBorderColor).usingColorSpace(.deviceRGB) ?? .systemBlue
+            annotation.interiorColor = NSColor(rectangleFillColor).usingColorSpace(.deviceRGB) ?? .clear
+            let border = PDFBorder()
+            border.lineWidth = CGFloat(rectangleBorderWidth)
+            annotation.border = border
+            page.addAnnotation(annotation)
+            selectedAnnotation = annotation
+            selectedAnnotationPageIndex = pageIndex
+            canvasSelectionMode = nil
+            revision += 1
+            status = "Drew rectangle · drag its handles to resize"
         case .textField(let name):
             guard selection.width >= 32, selection.height >= 18 else {
                 status = "Make the text field area at least 32 by 18 points. Drag again to place it."
@@ -144,6 +195,7 @@ extension EditorModel {
 
     private func kindLabel(_ kind: CanvasSelectionMode) -> String {
         switch kind {
+        case .rectangle: "rectangle"
         case .redaction: "redaction area"
         case .textField: "text field"
         case .checkBox: "checkbox"

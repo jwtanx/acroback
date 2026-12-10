@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var model: EditorModel
+    @State private var isRectangleColorPopoverPresented = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -14,8 +15,16 @@ struct ContentView: View {
                 HStack(spacing: 0) {
                     sidebar
                     Divider()
-                    PDFCanvas(model: model)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ZStack(alignment: .top) {
+                        PDFCanvas(model: model)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if model.isShowingRedactionBanner {
+                            RedactionStatusBanner(model: model)
+                                .padding(.top, 12)
+                                .padding(.horizontal, 12)
+                                .zIndex(1)
+                        }
+                    }
                 }
             }
             Divider()
@@ -67,11 +76,80 @@ struct ContentView: View {
             tool("Save As", icon: "doc.on.doc", action: model.saveAs, disabled: model.document == nil)
             Divider().frame(height: 24)
             tool("Add Pages", icon: "plus.square.on.square", action: model.appendPDF, disabled: model.document == nil)
-            tool("Remove", icon: "trash", action: model.deleteSelectedPage, disabled: model.document == nil || model.pageCount <= 1)
+            tool("Remove", icon: "trash", action: model.removeSelectedObjectOrPage,
+                 disabled: model.document == nil || (model.selectedAnnotation == nil && model.pageCount <= 1))
             tool("Rotate", icon: "rotate.right", action: model.rotateSelectedPage, disabled: model.document == nil)
             tool("Export Images", icon: "photo", action: model.presentImageExport, disabled: model.document == nil)
             Divider().frame(height: 24)
             tool("Add Text", icon: "textformat", action: model.addText, disabled: model.document == nil)
+            Menu {
+                Button(action: model.startRectanglePlacement) {
+                    Label("Draw Rectangle", systemImage: "rectangle")
+                }
+                Button(action: model.pickRectangleColor) {
+                    Label("Pick Color from PDF…", systemImage: "eyedropper")
+                }
+            } label: {
+                Label("Rectangle", systemImage: "rectangle")
+            }
+            .menuStyle(.borderlessButton)
+            .controlSize(.small)
+            .disabled(model.document == nil)
+            Button {
+                isRectangleColorPopoverPresented.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(model.rectangleBorderColor)
+                        .frame(width: 16, height: 16)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 3)
+                                .strokeBorder(Color.primary.opacity(0.24), lineWidth: 1)
+                        }
+                    Text("Style").fixedSize()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                }
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .popover(isPresented: $isRectangleColorPopoverPresented, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Rectangle Style")
+                        .font(.headline)
+                    ColorPicker("Border", selection: $model.rectangleBorderColor, supportsOpacity: false)
+                    ColorPicker("Fill", selection: $model.rectangleFillColor, supportsOpacity: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Border width")
+                            Spacer()
+                            Text("\(model.rectangleBorderWidth.formatted(.number.precision(.fractionLength(1)))) pt")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $model.rectangleBorderWidth, in: 0.5...12, step: 0.5)
+                    }
+                    Divider()
+                    Button {
+                        isRectangleColorPopoverPresented = false
+                        DispatchQueue.main.async { model.pickRectangleColor() }
+                    } label: {
+                        Label("Pick from PDF…", systemImage: "eyedropper")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(14)
+                .frame(width: 232)
+            }
+            .help("Rectangle border, fill, and width")
+                .disabled(model.document == nil)
             tool("Add Image", icon: "photo.badge.plus", action: model.addImage, disabled: model.document == nil)
             tool("Sign", icon: "signature", action: model.presentSignatureSheet, disabled: model.document == nil)
             tool("Edit Text", icon: "pencil", action: model.editSelectedText, disabled: model.document == nil)

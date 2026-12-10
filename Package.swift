@@ -28,7 +28,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AcrobackTextCoreTests",
-            dependencies: ["AcrobackTextCore", "AcrobackPDFiumBridge", "AcrobackPDFFeatures"]
+            dependencies: ["Acroback", "AcrobackTextCore", "AcrobackPDFiumBridge", "AcrobackPDFFeatures"]
         )
     ]
 )

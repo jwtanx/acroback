@@ -38,6 +38,7 @@ struct PendingPDFRedaction: Identifiable {
 
 enum CanvasSelectionMode: Equatable {
     case redaction
+    case rectangle
     case textField(name: String)
     case checkBox(name: String)
 }
@@ -66,6 +67,13 @@ final class EditorModel: ObservableObject {
     @Published var savedSignatures: [SavedSignature] = []
     @Published var pendingRedactions: [PendingPDFRedaction] = []
     @Published var canvasSelectionMode: CanvasSelectionMode?
+    @Published var rectangleBorderColor = Color.blue
+    @Published var rectangleFillColor = Color.blue.opacity(0.18)
+    @Published var rectangleBorderWidth = 2.0
+
+    var isShowingRedactionBanner: Bool {
+        canvasSelectionMode == .redaction || !pendingRedactions.isEmpty
+    }
 
     let fontFamilies = ["System", "Helvetica Neue", "Avenir Next", "Georgia", "Times New Roman", "Courier New"]
 

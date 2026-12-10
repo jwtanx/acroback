@@ -69,4 +69,12 @@ extension EditorModel {
         revision += 1
         status = "Removed annotation"
     }
+
+    func removeSelectedObjectOrPage() {
+        if selectedAnnotation != nil {
+            deleteSelectedAnnotation()
+        } else {
+            deleteSelectedPage()
+        }
+    }
 }
